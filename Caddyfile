@@ -1,0 +1,12 @@
+# Локальный HTTPS для тестов в одной сети.
+# Caddy создаёт собственный локальный центр сертификации.
+https://call.lan:8443 {
+  tls internal
+  reverse_proxy app:3000
+}
+
+# Отдельный защищённый WebSocket-вход к LiveKit.
+https://call.lan:8444 {
+  tls internal
+  reverse_proxy livekit:7880
+}

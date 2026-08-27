@@ -1,0 +1,25 @@
+{
+  # Сертификат для IP выдаёт Certbot, поэтому Caddy не пытается создать свой.
+  auto_https disable_certs
+  # Клиенты при обращении к IP часто не посылают SNI.
+  default_sni {$PUBLIC_IP}
+}
+
+http://{$PUBLIC_IP} {
+  handle /.well-known/acme-challenge/* {
+    root * /var/www/certbot
+    file_server
+  }
+
+  redir https://{host}{uri} permanent
+}
+
+https://{$PUBLIC_IP} {
+  tls /etc/letsencrypt/live/{$PUBLIC_IP}/fullchain.pem /etc/letsencrypt/live/{$PUBLIC_IP}/privkey.pem
+  reverse_proxy app:3000
+}
+
+https://{$PUBLIC_IP}:7880 {
+  tls /etc/letsencrypt/live/{$PUBLIC_IP}/fullchain.pem /etc/letsencrypt/live/{$PUBLIC_IP}/privkey.pem
+  reverse_proxy livekit:7880
+}

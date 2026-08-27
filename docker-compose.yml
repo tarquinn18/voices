@@ -1,0 +1,36 @@
+services:
+  app:
+    build: .
+    environment:
+      PORT: 3000
+      LIVEKIT_URL: ${LIVEKIT_URL:-ws://localhost:7880}
+      LIVEKIT_INTERNAL_URL: http://livekit:7880
+      LIVEKIT_API_KEY: devkey
+      LIVEKIT_API_SECRET: development-livekit-secret-change-me-2026
+    ports:
+      - "3000:3000"
+    depends_on:
+      - livekit
+
+  livekit:
+    image: livekit/livekit-server:v1.9
+    command: --config /etc/livekit.yaml --node-ip ${LIVEKIT_NODE_IP:-127.0.0.1}
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+
+  caddy:
+    image: caddy:2.10-alpine
+    depends_on:
+      - app
+      - livekit
+    ports:
+      - "8443:8443"
+      - "8444:8444"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.caddy-data:/data
+      - ./.caddy-config:/config

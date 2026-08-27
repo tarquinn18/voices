@@ -1,0 +1,64 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      PORT: 3000
+      LIVEKIT_URL: wss://${PUBLIC_IP}:7880
+      LIVEKIT_INTERNAL_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      CHAT_DATA_PATH: /app/data/chat.json
+    volumes:
+      - chat-data:/app/data
+    depends_on:
+      - livekit
+
+  livekit:
+    image: livekit/livekit-server:v1.9
+    restart: unless-stopped
+    command: --node-ip ${LIVEKIT_NODE_IP}
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: info
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: true
+        room:
+          max_participants: 9
+        keys:
+          ${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}
+    ports:
+      - "7881:7881"
+      - "7882:7882/udp"
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+      - livekit
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "7880:7880"
+    volumes:
+      - ./deploy/Caddyfile.production:/etc/caddy/Caddyfile:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /var/www/certbot:/var/www/certbot:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  chat-data:
+  caddy-data:
+  caddy-config:
