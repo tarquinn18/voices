@@ -47,7 +47,7 @@ function roomFromUrl() {
   return ROOMS.find((room) => room.id === roomId) ?? ROOMS[0];
 }
 
-function Conference({ currentRoom, identity, name }: { currentRoom: RoomInfo; identity: string; name: string }) {
+function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSuppressionChange }: { currentRoom: RoomInfo; identity: string; name: string; noiseSuppression: boolean; onNoiseSuppressionChange: (value: boolean) => void }) {
   const room = useRoomContext();
   const { localParticipant } = useLocalParticipant();
   const tracks = useTracks([Track.Source.Camera]);
@@ -57,7 +57,6 @@ function Conference({ currentRoom, identity, name }: { currentRoom: RoomInfo; id
   const [debugNames, setDebugNames] = useState<string[]>([]);
   const [debugError, setDebugError] = useState('');
   const [deviceError, setDeviceError] = useState('');
-  const [noiseSuppression, setNoiseSuppression] = useState(true);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatWidth, setChatWidth] = useState<number | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -303,9 +302,9 @@ function Conference({ currentRoom, identity, name }: { currentRoom: RoomInfo; id
     const wasMicrophoneEnabled = localParticipant.isMicrophoneEnabled;
     try {
       if (wasMicrophoneEnabled) await localParticipant.setMicrophoneEnabled(false);
-      setNoiseSuppression(nextValue);
+      onNoiseSuppressionChange(nextValue);
       if (wasMicrophoneEnabled) {
-        await localParticipant.setMicrophoneEnabled(true, { noiseSuppression: nextValue, echoCancellation: true, autoGainControl: true });
+        await localParticipant.setMicrophoneEnabled(true, { noiseSuppression: nextValue, echoCancellation: nextValue, autoGainControl: nextValue });
       }
     } catch (error) {
       setDeviceError(`Не удалось изменить шумоподавление: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
@@ -315,8 +314,8 @@ function Conference({ currentRoom, identity, name }: { currentRoom: RoomInfo; id
   async function saveName(event: React.FormEvent) {
     event.preventDefault();
     const nextName = nameDraft.trim();
-    if (!nextName || nextName.length > 32) {
-      setDeviceError('Имя должно содержать от 1 до 32 символов.');
+    if (nextName.length < 2 || nextName.length > 32) {
+      setDeviceError('Имя должно содержать от 2 до 32 символов.');
       return;
     }
     try {
@@ -696,6 +695,7 @@ function ParticipantVideo({
   const initials = name.trim().slice(0, 2).toUpperCase() || '?';
   const isSpeaking = participant.participant.isSpeaking;
   const isMicrophoneEnabled = participant.participant.isMicrophoneEnabled;
+  const isCameraEnabled = participant.participant.isCameraEnabled;
   const isRemote = isRemoteParticipant(participant.participant);
   const remoteNetworkQuality = isRemote ? networkQualityFromParticipant(participant.participant) : 'unknown';
   const [volumeOpen, setVolumeOpen] = useState(false);
@@ -743,7 +743,7 @@ function ParticipantVideo({
       tabIndex={0}
       aria-label={`Показать крупно: ${label}`}
     >
-      {track ? <VideoTrack trackRef={track} style={{ objectFit: 'contain', objectPosition: 'center', background: '#090a10' }} /> : <span className="camera-off-avatar" aria-label={`${label}: камера выключена`}>{initials}</span>}
+      {track && isCameraEnabled ? <VideoTrack trackRef={track} style={{ objectFit: 'contain', objectPosition: 'center', background: '#090a10' }} /> : <span className="camera-off-avatar" aria-label={`${label}: камера выключена`}>{initials}</span>}
       {onEditName ? <button type="button" className="participant-name participant-name--editable" onClick={(event) => { event.stopPropagation(); onEditName(); }}>{label}</button> : <span className="participant-name">{label}</span>}
       {participant.isDebug && <span className="debug-badge">тест</span>}
       {isRemote && <span className={`participant-network-quality network-quality--${remoteNetworkQuality}`} title={`Качество сети ${label}: ${networkQualityLabel(remoteNetworkQuality)}`}><NetworkIcon quality={remoteNetworkQuality} /></span>}
@@ -752,7 +752,7 @@ function ParticipantVideo({
         {volumeOpen && <div className="participant-volume-popover"><input type="range" min="0" max="1" step="0.05" value={volume} onChange={(event) => updateVolume(Number(event.target.value))} aria-label={`Громкость ${label}`} /><span>{Math.round(volume * 100)}%</span></div>}
       </div>}
       <span className="media-state-icons">
-        {!track && <MediaDisabledIcon kind="camera" />}
+        {(!track || !isCameraEnabled) && <MediaDisabledIcon kind="camera" />}
         {!isMicrophoneEnabled && <MediaDisabledIcon kind="microphone" />}
       </span>
       {isSpeaking && <span className="speaking-indicator" title={`${label} говорит`} aria-label={`${label} говорит`} />}
@@ -809,7 +809,7 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
     void fetch('/api/remembered-name')
       .then((response) => response.ok ? response.json() as Promise<{ name?: unknown }> : null)
       .then((body) => {
-        if (!active || typeof body?.name !== 'string' || !body.name.trim()) return;
+        if (!active || typeof body?.name !== 'string' || body.name.trim().length < 2) return;
         setName((currentName) => currentName.trim() ? currentName : body.name.trim());
       })
       .catch(() => undefined)
@@ -818,17 +818,22 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   }, []);
 
   async function connectWithName(nextName: string) {
+    const normalizedName = nextName.trim();
+    if (normalizedName.length < 2 || normalizedName.length > 32) {
+      setError('Введите имя длиной от 2 до 32 символов.');
+      return;
+    }
     setPending(true);
     setError('');
     try {
       const response = await fetch('/api/connection-details', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nextName, roomId: room.id }),
+        body: JSON.stringify({ name: normalizedName, roomId: room.id }),
       });
       const body = await response.json() as ConnectionDetails & { error?: string };
       if (!response.ok) throw new Error(body.error ?? 'Не удалось подключиться.');
-      onConnected({ ...body, room, name: nextName.trim() });
+      onConnected({ ...body, room, name: normalizedName });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Неизвестная ошибка.');
     } finally {
@@ -837,7 +842,7 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   }
 
   useEffect(() => {
-    if (!isDirectRoomLink || !rememberedNameLoaded || !name.trim() || pending || automaticJoinAttempted.current) return;
+    if (!isDirectRoomLink || !rememberedNameLoaded || name.trim().length < 2 || pending || automaticJoinAttempted.current) return;
     automaticJoinAttempted.current = true;
     void connectWithName(name);
   }, [isDirectRoomLink, rememberedNameLoaded, name, pending]);
@@ -874,6 +879,7 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
 function App() {
   const [details, setDetails] = useState<ActiveConnection | null>(null);
   const [rememberedName, setRememberedName] = useState('');
+  const [noiseSuppression, setNoiseSuppression] = useState(true);
   if (!details) return <JoinScreen initialName={rememberedName} initialRoom={roomFromUrl()} onConnected={(connection) => { window.history.replaceState(null, '', `?room=${connection.room.id}`); setRememberedName(connection.name); setDetails(connection); }} />;
   return (
     <LiveKitRoom
@@ -881,7 +887,7 @@ function App() {
       token={details.token}
       serverUrl={details.serverUrl}
       connect
-      audio={{ deviceId: 'default', echoCancellation: true, noiseSuppression: true, autoGainControl: true }}
+      audio={{ deviceId: 'default', echoCancellation: noiseSuppression, noiseSuppression, autoGainControl: noiseSuppression }}
       video
       options={{
         adaptiveStream: true,
@@ -895,7 +901,7 @@ function App() {
         setDetails(null);
       }}
     >
-      <Conference currentRoom={details.room} identity={details.identity} name={details.name} />
+      <Conference currentRoom={details.room} identity={details.identity} name={details.name} noiseSuppression={noiseSuppression} onNoiseSuppressionChange={setNoiseSuppression} />
     </LiveKitRoom>
   );
 }

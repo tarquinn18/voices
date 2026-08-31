@@ -107,7 +107,7 @@ async function loadKnownNames() {
       Object.entries(parsed).forEach(([networkKey, record]) => {
         if (record && typeof record === 'object'
           && typeof (record as KnownName).name === 'string'
-          && (record as KnownName).name.length > 0
+          && (record as KnownName).name.trim().length >= 2
           && (record as KnownName).name.length <= 32
           && typeof (record as KnownName).lastSeenAt === 'number') {
           validRecords.push([networkKey, record as KnownName]);
@@ -180,8 +180,8 @@ app.get('/api/remembered-name', async (request, response) => {
 
 app.post('/api/remembered-name', async (request, response) => {
   const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
-  if (!name || name.length > 32) {
-    response.status(400).json({ error: 'Имя должно содержать от 1 до 32 символов.' });
+  if (name.length < 2 || name.length > 32) {
+    response.status(400).json({ error: 'Имя должно содержать от 2 до 32 символов.' });
     return;
   }
   await rememberName(request, name);
@@ -294,8 +294,8 @@ app.post('/api/connection-details', async (request, response) => {
   const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
   const roomName = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
 
-  if (name.length < 1 || name.length > 32) {
-    response.status(400).json({ error: 'Введите имя длиной от 1 до 32 символов.' });
+  if (name.length < 2 || name.length > 32) {
+    response.status(400).json({ error: 'Введите имя длиной от 2 до 32 символов.' });
     return;
   }
   if (!roomIds.has(roomName)) {
