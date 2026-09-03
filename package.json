@@ -7,11 +7,13 @@
     "dev:client": "vite --host 0.0.0.0",
     "dev:server": "tsx watch server/index.ts",
     "build": "vite build && tsc -p tsconfig.server.json",
+    "check": "tsc -p tsconfig.json && npm run build",
     "start": "node dist-server/index.js"
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.12",
     "@livekit/components-styles": "^1.1.6",
+    "@shiguredo/rnnoise-wasm": "2025.1.5",
     "express": "^5.1.0",
     "livekit-client": "^2.15.4",
     "livekit-server-sdk": "^2.14.0",

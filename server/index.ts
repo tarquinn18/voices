@@ -13,21 +13,109 @@ const livekitUrl = process.env.LIVEKIT_URL ?? 'ws://localhost:7880';
 const livekitInternalUrl = process.env.LIVEKIT_INTERNAL_URL ?? livekitUrl.replace(/^ws/, 'http');
 const apiKey = process.env.LIVEKIT_API_KEY ?? 'devkey';
 const apiSecret = process.env.LIVEKIT_API_SECRET ?? 'development-livekit-secret-change-me-2026';
+if (process.env.NODE_ENV === 'production') {
+  if (!process.env.LIVEKIT_API_KEY || !process.env.LIVEKIT_API_SECRET || apiSecret.length < 32 || apiKey === 'devkey') {
+    throw new Error('Production requires explicit, non-development LiveKit credentials.');
+  }
+  if (!/^wss:\/\//.test(livekitUrl) || !/^https?:\/\//.test(livekitInternalUrl)) {
+    throw new Error('Production LiveKit URLs are invalid.');
+  }
+}
 const roomService = new RoomServiceClient(livekitInternalUrl, apiKey, apiSecret);
 const screenShareLocks = new Map<string, { identity: string; expiresAt: number }>();
+const musicModeLocks = new Map<string, { identity: string; expiresAt: number }>();
 const chatDataPath = process.env.CHAT_DATA_PATH ?? path.join(process.cwd(), 'data', 'chat.json');
 const chatImagesDirectory = path.join(path.dirname(chatDataPath), 'images');
 const knownNamesPath = path.join(path.dirname(chatDataPath), 'known-names.json');
 const chatRetentionMs = 24 * 60 * 60 * 1000;
 const knownNameRetentionMs = 30 * 24 * 60 * 60 * 1000;
-type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string };
+const adminPin = process.env.ADMIN_PIN ?? '';
+const adminAttempts = new Map<string, { failures: number; blockedUntil: number }>();
+const requestLimits = new Map<string, { count: number; resetAt: number }>();
+const allowedChatReactions = new Set(['👍', '❤️', '😂', '😮', '😢', '😡', '🎲', '🔥', '👏', '💯', '🤔', '👀', '🙏', '✅', '❌', '⚔️', '✨', '💀', '🤡', '🍿', '🐱', '🎉']);
+const appSessionTtlMs = 12 * 60 * 60 * 1000;
+const featureLockLeaseMs = 2 * 60 * 1000;
+const maxMessagesPerRoom = 500;
+const maxChatImageBytes = 500 * 1024 * 1024;
+const maxRoomImageBytes = 100 * 1024 * 1024;
+type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string; imageBytes?: number; reactions?: Record<string, string[]> };
 type KnownName = { name: string; lastSeenAt: number };
+type AppSession = { identity: string; roomId: string; expiresAt: number };
 let chatMessages: StoredChatMessage[] = [];
 let chatSaveQueue = Promise.resolve();
 let knownNames: Record<string, KnownName> = {};
 let knownNamesSaveQueue = Promise.resolve();
+let totalChatImageBytes = 0;
 
-app.use(express.json({ limit: '7mb' }));
+app.disable('x-powered-by');
+app.use((_request, response, next) => {
+  response.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  });
+  next();
+});
+// Images arrive as base64 and need a larger parser limit. Every other endpoint
+// accepts only small control messages.
+app.use('/api/chat/image', (request, response, next) => {
+  if (allowRequest(request, response, 'chat-image-body', 15, 60 * 60 * 1000)) next();
+});
+app.use('/api/chat/image', express.json({ limit: '7mb' }));
+app.use(express.json({ limit: '64kb' }));
+
+function createAppSessionToken(session: AppSession) {
+  const payload = Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
+  const signature = crypto.createHmac('sha256', apiSecret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function readAppSession(request: express.Request): AppSession | undefined {
+  const authorization = request.get('authorization') ?? '';
+  if (!authorization.startsWith('Bearer ')) return undefined;
+  const [payload, signature, extra] = authorization.slice('Bearer '.length).split('.');
+  if (!payload || !signature || extra) return undefined;
+  const expectedSignature = crypto.createHmac('sha256', apiSecret).update(payload).digest();
+  let submittedSignature: Buffer;
+  try {
+    submittedSignature = Buffer.from(signature, 'base64url');
+  } catch {
+    return undefined;
+  }
+  if (submittedSignature.length !== expectedSignature.length || !crypto.timingSafeEqual(submittedSignature, expectedSignature)) return undefined;
+  try {
+    const session = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Partial<AppSession>;
+    if (typeof session.identity !== 'string' || !session.identity || session.identity.length > 100
+      || typeof session.roomId !== 'string' || !roomIds.has(session.roomId)
+      || typeof session.expiresAt !== 'number' || session.expiresAt <= Date.now()) return undefined;
+    return session as AppSession;
+  } catch {
+    return undefined;
+  }
+}
+
+function requireAppSession(request: express.Request, response: express.Response, requestedRoomId?: string) {
+  const session = readAppSession(request);
+  if (!session || (requestedRoomId !== undefined && requestedRoomId !== session.roomId)) {
+    response.status(401).json({ error: 'Подключение устарело. Перезайдите в комнату.' });
+    return undefined;
+  }
+  return session;
+}
+
+function allowRequest(request: express.Request, response: express.Response, bucket: string, limit: number, windowMs: number) {
+  const now = Date.now();
+  // Keep the network key in the bucket even for authenticated calls so an
+  // attacker cannot bypass the limit by minting many anonymous sessions.
+  const key = `${bucket}:${getNetworkKey(request)}`;
+  const current = requestLimits.get(key);
+  const next = !current || current.resetAt <= now ? { count: 1, resetAt: now + windowMs } : { ...current, count: current.count + 1 };
+  requestLimits.set(key, next);
+  if (next.count <= limit) return true;
+  response.set('Retry-After', String(Math.max(1, Math.ceil((next.resetAt - now) / 1000))));
+  response.status(429).json({ error: 'Слишком много запросов. Попробуйте немного позже.' });
+  return false;
+}
 
 const telemetryEvents = new Set([
   'joined',
@@ -37,19 +125,23 @@ const telemetryEvents = new Set([
   'browser-offline',
   'browser-online',
   'media-devices-error',
+  'active-device-changed',
   'connection-quality',
+  'rnnoise-error',
 ]);
 
 app.post('/api/telemetry', (request, response) => {
-  const { roomId, identity } = readRoomAndIdentity(request.body);
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'telemetry', 180, 60 * 1000)) return;
   const requestBody = request.body as { event?: unknown; detail?: unknown } | undefined;
   const event = typeof requestBody?.event === 'string' ? requestBody.event : '';
   const detail = typeof requestBody?.detail === 'string' ? requestBody.detail.slice(0, 160) : '';
-  if (!roomIds.has(roomId) || !identity || !telemetryEvents.has(event)) {
+  if (!telemetryEvents.has(event)) {
     response.status(400).end();
     return;
   }
-  const participantId = identity.split(':', 1)[0];
+  const participantId = session.identity.split(':', 1)[0];
   console.info(JSON.stringify({ type: 'call-telemetry', at: new Date().toISOString(), event, detail, roomId, participantId, networkKey: getNetworkKey(request) }));
   response.status(204).end();
 });
@@ -66,6 +158,15 @@ app.get('/api/rooms', async (_request, response) => {
   }
 });
 
+app.get('/api/health', async (_request, response) => {
+  try {
+    await Promise.all([chatReady, knownNamesReady]);
+    response.json({ status: 'ok' });
+  } catch {
+    response.status(503).json({ status: 'unavailable' });
+  }
+});
+
 async function loadChatMessages() {
   try {
     const serialized = await fs.readFile(chatDataPath, 'utf8');
@@ -74,16 +175,50 @@ async function loadChatMessages() {
       chatMessages = parsed.filter((message): message is StoredChatMessage => Boolean(
         message && typeof message === 'object'
         && typeof (message as StoredChatMessage).id === 'string'
-        && typeof (message as StoredChatMessage).roomId === 'string'
+        && roomIds.has((message as StoredChatMessage).roomId)
         && typeof (message as StoredChatMessage).author === 'string'
+        && (message as StoredChatMessage).author.length >= 2
+        && (message as StoredChatMessage).author.length <= 32
         && typeof (message as StoredChatMessage).text === 'string'
-        && typeof (message as StoredChatMessage).sentAt === 'number',
+        && (message as StoredChatMessage).text.length <= 500
+        && typeof (message as StoredChatMessage).sentAt === 'number'
+        && ((message as StoredChatMessage).identity === undefined || (typeof (message as StoredChatMessage).identity === 'string' && (message as StoredChatMessage).identity!.length <= 100))
+        && ((message as StoredChatMessage).imageFileName === undefined || /^[0-9a-f-]{36}\.(?:jpg|png|webp|gif)$/.test((message as StoredChatMessage).imageFileName!))
+        && ((message as StoredChatMessage).reactions === undefined || isValidReactions((message as StoredChatMessage).reactions)),
       ));
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.error('Unable to load chat history', error);
   }
   purgeExpiredChatMessages();
+  await reconcileChatImages();
+}
+
+async function reconcileChatImages() {
+  totalChatImageBytes = 0;
+  const messagesByImage = new Map(chatMessages.filter((message) => message.imageFileName).map((message) => [message.imageFileName!, message]));
+  let fileNames: string[] = [];
+  try {
+    fileNames = await fs.readdir(chatImagesDirectory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.error('Unable to inspect chat images', error);
+    return;
+  }
+  await Promise.all(fileNames.map(async (fileName) => {
+    const message = messagesByImage.get(fileName);
+    if (!message) {
+      await fs.unlink(path.join(chatImagesDirectory, fileName)).catch(() => undefined);
+      return;
+    }
+    try {
+      const statistics = await fs.stat(path.join(chatImagesDirectory, fileName));
+      message.imageBytes = statistics.size;
+      totalChatImageBytes += statistics.size;
+    } catch {
+      message.imageFileName = undefined;
+      message.imageBytes = undefined;
+    }
+  }));
 }
 
 function getNetworkKey(request: express.Request) {
@@ -143,7 +278,10 @@ function purgeExpiredChatMessages() {
   const expiredMessages = chatMessages.filter((message) => message.sentAt < cutoff);
   chatMessages = chatMessages.filter((message) => message.sentAt >= cutoff);
   expiredMessages.forEach((message) => {
-    if (message.imageFileName) void fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
+    if (message.imageFileName) {
+      totalChatImageBytes = Math.max(0, totalChatImageBytes - (message.imageBytes ?? 0));
+      void fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
+    }
   });
   return expiredMessages.length > 0;
 }
@@ -163,14 +301,91 @@ const knownNamesReady = loadKnownNames();
 setInterval(() => {
   if (purgeExpiredChatMessages()) void saveChatMessages();
   if (purgeKnownNames()) void saveKnownNames();
+  const now = Date.now();
+  requestLimits.forEach((record, key) => { if (record.resetAt <= now) requestLimits.delete(key); });
+  adminAttempts.forEach((record, key) => { if (record.blockedUntil > 0 && record.blockedUntil <= now) adminAttempts.delete(key); });
 }, 60 * 60 * 1000).unref();
 
-function readRoomAndIdentity(body: unknown) {
-  const requestBody = body as { roomId?: unknown; identity?: unknown } | undefined;
-  const roomId = typeof requestBody?.roomId === 'string' ? requestBody.roomId : '';
-  const identity = typeof requestBody?.identity === 'string' ? requestBody.identity : '';
-  return { roomId, identity };
+function isValidAdminPin(request: express.Request) {
+  const networkKey = getNetworkKey(request);
+  const attempt = adminAttempts.get(networkKey);
+  if ((attempt?.blockedUntil ?? 0) > Date.now()) return false;
+  const submittedPin = request.get('x-admin-pin') ?? '';
+  const isValid = Boolean(adminPin) && submittedPin.length === adminPin.length
+    && crypto.timingSafeEqual(Buffer.from(submittedPin), Buffer.from(adminPin));
+  if (isValid) {
+    adminAttempts.delete(networkKey);
+    return true;
+  }
+  const failures = (attempt?.failures ?? 0) + 1;
+  adminAttempts.set(networkKey, { failures, blockedUntil: failures >= 5 ? Date.now() + 15 * 60 * 1000 : 0 });
+  return false;
 }
+
+async function participantIsPresent(roomId: string, identity: string) {
+  try {
+    const participants = await roomService.listParticipants(roomId);
+    return participants.some((participant) => participant.identity === identity);
+  } catch (error) {
+    console.warn('Unable to verify LiveKit participant', error);
+    return false;
+  }
+}
+
+async function getParticipantDisplayName(roomId: string, identity: string) {
+  try {
+    const participants = await roomService.listParticipants(roomId);
+    const participant = participants.find((item) => item.identity === identity);
+    const name = participant?.name?.trim() ?? '';
+    return name.length >= 2 && name.length <= 32 ? name : undefined;
+  } catch (error) {
+    console.warn('Unable to read LiveKit participant name', error);
+    return undefined;
+  }
+}
+
+app.post('/api/admin/verify', (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'admin', 10, 15 * 60 * 1000)) return;
+  if (!isValidAdminPin(request)) {
+    response.status(403).json({ error: 'Неверный PIN или слишком много попыток.' });
+    return;
+  }
+  response.status(204).end();
+});
+
+app.get('/api/admin/participants', async (request, response) => {
+  const roomId = typeof request.query.roomId === 'string' ? request.query.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'admin', 30, 15 * 60 * 1000)) return;
+  if (!isValidAdminPin(request)) {
+    response.status(403).json({ error: 'Нет доступа к панели администратора.' });
+    return;
+  }
+  try {
+    const participants = await roomService.listParticipants(roomId);
+    response.json({ participants: participants.map((participant) => ({ identity: participant.identity, name: participant.name })) });
+  } catch {
+    response.status(503).json({ error: 'Не удалось получить список участников.' });
+  }
+});
+
+app.post('/api/admin/remove-participant', async (request, response) => {
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const targetIdentity = typeof request.body?.targetIdentity === 'string' ? request.body.targetIdentity : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'admin', 30, 15 * 60 * 1000)) return;
+  if (!targetIdentity || targetIdentity.length > 100 || !isValidAdminPin(request)) {
+    response.status(403).json({ error: 'Нет доступа к панели администратора.' });
+    return;
+  }
+  try {
+    await roomService.removeParticipant(roomId, targetIdentity);
+    response.status(204).end();
+  } catch {
+    response.status(503).json({ error: 'Не удалось отключить участника.' });
+  }
+});
 
 app.get('/api/remembered-name', async (request, response) => {
   await knownNamesReady;
@@ -179,6 +394,8 @@ app.get('/api/remembered-name', async (request, response) => {
 });
 
 app.post('/api/remembered-name', async (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'remembered-name', 20, 60 * 60 * 1000)) return;
   const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
   if (name.length < 2 || name.length > 32) {
     response.status(400).json({ error: 'Имя должно содержать от 2 до 32 символов.' });
@@ -188,109 +405,230 @@ app.post('/api/remembered-name', async (request, response) => {
   response.status(204).end();
 });
 
-app.post('/api/screen-share/claim', (request, response) => {
-  const { roomId, identity } = readRoomAndIdentity(request.body);
-  if (!roomIds.has(roomId) || !identity || identity.length > 100) {
-    response.status(400).json({ error: 'Некорректная комната или участник.' });
+app.post('/api/screen-share/claim', async (request, response) => {
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'screen-share', 30, 60 * 1000)) return;
+  const identity = session.identity;
+
+  if (!await participantIsPresent(roomId, identity)) {
+    response.status(409).json({ error: 'Участник ещё не подключён к комнате.' });
     return;
   }
 
   const existingLock = screenShareLocks.get(roomId);
   if (existingLock && existingLock.expiresAt > Date.now() && existingLock.identity !== identity) {
-    response.status(409).json({ error: 'Другой участник уже демонстрирует экран.' });
-    return;
+    if (await participantIsPresent(roomId, existingLock.identity)) {
+      response.status(409).json({ error: 'Другой участник уже демонстрирует экран.' });
+      return;
+    }
   }
 
   // The client releases this lock when sharing ends. The expiry also protects the room if a browser crashes.
-  screenShareLocks.set(roomId, { identity, expiresAt: Date.now() + 2 * 60 * 60 * 1000 });
+  screenShareLocks.set(roomId, { identity, expiresAt: Date.now() + featureLockLeaseMs });
   response.json({ ok: true });
 });
 
 app.post('/api/screen-share/release', (request, response) => {
-  const { roomId, identity } = readRoomAndIdentity(request.body);
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session) return;
+  const identity = session.identity;
   const existingLock = screenShareLocks.get(roomId);
   if (existingLock?.identity === identity) screenShareLocks.delete(roomId);
   response.status(204).end();
 });
 
-app.get('/api/chat', async (request, response) => {
-  const roomId = typeof request.query.roomId === 'string' ? request.query.roomId : '';
-  if (!roomIds.has(roomId)) {
-    response.status(400).json({ error: 'Выберите одну из доступных комнат.' });
+app.post('/api/music-mode/claim', async (request, response) => {
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'music-mode', 30, 60 * 1000)) return;
+  const identity = session.identity;
+  if (!await participantIsPresent(roomId, identity)) {
+    response.status(409).json({ error: 'Участник ещё не подключён к комнате.' });
     return;
   }
+  const existingLock = musicModeLocks.get(roomId);
+  if (existingLock && existingLock.expiresAt > Date.now() && existingLock.identity !== identity) {
+    if (await participantIsPresent(roomId, existingLock.identity)) {
+      response.status(409).json({ error: 'Другой участник уже включил режим музыки.' });
+      return;
+    }
+  }
+  musicModeLocks.set(roomId, { identity, expiresAt: Date.now() + featureLockLeaseMs });
+  response.json({ ok: true });
+});
+
+app.post('/api/music-mode/release', (request, response) => {
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session) return;
+  const identity = session.identity;
+  if (musicModeLocks.get(roomId)?.identity === identity) musicModeLocks.delete(roomId);
+  response.status(204).end();
+});
+
+app.get('/api/chat', async (request, response) => {
+  const roomId = typeof request.query.roomId === 'string' ? request.query.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'chat-read', 120, 60 * 1000)) return;
   await chatReady;
   if (purgeExpiredChatMessages()) await saveChatMessages();
-  response.json({ messages: chatMessages.filter((message) => message.roomId === roomId).map(toChatResponse) });
+  response.json({ messages: chatMessages.filter((message) => message.roomId === roomId).slice(-maxMessagesPerRoom).map((message) => toChatResponse(message, session.identity)) });
 });
 
 app.post('/api/chat', async (request, response) => {
-  const { roomId, identity } = readRoomAndIdentity(request.body);
-  const requestBody = request.body as { name?: unknown; text?: unknown } | undefined;
-  const author = typeof requestBody?.name === 'string' ? requestBody.name.trim() : '';
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'chat-write', 60, 60 * 1000)) return;
+  const identity = session.identity;
+  const requestBody = request.body as { text?: unknown } | undefined;
   const text = typeof requestBody?.text === 'string' ? requestBody.text.trim() : '';
-  if (!roomIds.has(roomId) || !identity || !author || author.length > 32 || !text || text.length > 500) {
+  if (!text || text.length > 500) {
     response.status(400).json({ error: 'Некорректное сообщение.' });
+    return;
+  }
+  const author = await getParticipantDisplayName(roomId, identity);
+  if (!author) {
+    response.status(409).json({ error: 'Участник уже не подключён к комнате.' });
     return;
   }
   await chatReady;
   if (purgeExpiredChatMessages()) await saveChatMessages();
+  if (chatMessages.filter((message) => message.roomId === roomId).length >= maxMessagesPerRoom) {
+    response.status(429).json({ error: 'В комнате накопилось слишком много сообщений. Подождите автоматической очистки.' });
+    return;
+  }
   const message: StoredChatMessage = { id: crypto.randomUUID(), roomId, author, text, sentAt: Date.now(), identity };
   chatMessages.push(message);
   await saveChatMessages();
-  response.status(201).json(toChatResponse(message));
+  response.status(201).json(toChatResponse(message, identity));
 });
 
 app.post('/api/chat/image', async (request, response) => {
-  const { roomId, identity } = readRoomAndIdentity(request.body);
-  const requestBody = request.body as { name?: unknown; dataUrl?: unknown } | undefined;
-  const author = typeof requestBody?.name === 'string' ? requestBody.name.trim() : '';
+  const roomId = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'chat-image', 12, 60 * 60 * 1000)) return;
+  const identity = session.identity;
+  const requestBody = request.body as { dataUrl?: unknown } | undefined;
   const dataUrl = typeof requestBody?.dataUrl === 'string' ? requestBody.dataUrl : '';
   const matchedImage = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-  if (!roomIds.has(roomId) || !identity || !author || author.length > 32 || !matchedImage) {
+  if (!matchedImage) {
     response.status(400).json({ error: 'Некорректная картинка.' });
     return;
   }
+  const author = await getParticipantDisplayName(roomId, identity);
+  if (!author) {
+    response.status(409).json({ error: 'Участник уже не подключён к комнате.' });
+    return;
+  }
   const image = Buffer.from(matchedImage[2], 'base64');
-  if (!image.length || image.length > 5 * 1024 * 1024) {
-    response.status(400).json({ error: 'Картинка должна быть не больше 5 МБ.' });
+  const maximumImageSize = matchedImage[1] === 'image/gif' ? 1024 * 1024 : 5 * 1024 * 1024;
+  if (!image.length || image.length > maximumImageSize || !hasExpectedImageSignature(matchedImage[1], image)) {
+    response.status(400).json({ error: matchedImage[1] === 'image/gif' ? 'GIF должен быть не больше 1 МБ.' : 'Картинка должна быть не больше 5 МБ.' });
     return;
   }
   const extension = matchedImage[1] === 'image/jpeg' ? 'jpg' : matchedImage[1].slice('image/'.length);
   const imageFileName = `${crypto.randomUUID()}.${extension}`;
   await chatReady;
   if (purgeExpiredChatMessages()) await saveChatMessages();
+  if (chatMessages.filter((message) => message.roomId === roomId).length >= maxMessagesPerRoom) {
+    response.status(429).json({ error: 'В комнате накопилось слишком много сообщений. Подождите автоматической очистки.' });
+    return;
+  }
+  const roomImageBytes = chatMessages.reduce((total, message) => total + (message.roomId === roomId ? message.imageBytes ?? 0 : 0), 0);
+  if (totalChatImageBytes + image.length > maxChatImageBytes || roomImageBytes + image.length > maxRoomImageBytes) {
+    response.status(507).json({ error: 'Для картинок в чате временно закончилось выделенное место.' });
+    return;
+  }
   await fs.mkdir(chatImagesDirectory, { recursive: true });
   await fs.writeFile(path.join(chatImagesDirectory, imageFileName), image);
-  const message: StoredChatMessage = { id: crypto.randomUUID(), roomId, author, text: '', sentAt: Date.now(), identity, imageFileName };
+  totalChatImageBytes += image.length;
+  const message: StoredChatMessage = { id: crypto.randomUUID(), roomId, author, text: '', sentAt: Date.now(), identity, imageFileName, imageBytes: image.length };
   chatMessages.push(message);
   await saveChatMessages();
-  response.status(201).json(toChatResponse(message));
+  response.status(201).json(toChatResponse(message, identity));
 });
 
 app.delete('/api/chat/:messageId', async (request, response) => {
-  const { identity } = readRoomAndIdentity(request.body);
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'chat-write', 60, 60 * 1000)) return;
+  const identity = session.identity;
+  await chatReady;
   const messageIndex = chatMessages.findIndex((message) => message.id === request.params.messageId);
   if (!identity || messageIndex < 0) {
     response.status(404).end();
     return;
   }
   const message = chatMessages[messageIndex];
-  if (message.identity !== identity) {
+  if (message.roomId !== session.roomId || message.identity !== identity) {
     response.status(403).json({ error: 'Можно удалить только собственное сообщение из текущего подключения.' });
     return;
   }
   chatMessages.splice(messageIndex, 1);
-  if (message.imageFileName) await fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
+  if (message.imageFileName) {
+    totalChatImageBytes = Math.max(0, totalChatImageBytes - (message.imageBytes ?? 0));
+    await fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
+  }
   await saveChatMessages();
   response.status(204).end();
 });
 
-function toChatResponse(message: StoredChatMessage) {
-  return { id: message.id, author: message.author, text: message.text, sentAt: message.sentAt, imageUrl: message.imageFileName ? `/api/chat-images/${message.imageFileName}` : undefined };
+app.post('/api/chat/:messageId/reactions', async (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'chat-write', 60, 60 * 1000)) return;
+  const identity = session.identity;
+  const emoji = typeof request.body?.emoji === 'string' ? request.body.emoji : '';
+  await chatReady;
+  const message = chatMessages.find((item) => item.id === request.params.messageId);
+  if (!message || message.roomId !== session.roomId || !allowedChatReactions.has(emoji)) {
+    response.status(400).json({ error: 'Некорректная реакция.' });
+    return;
+  }
+  if (!await participantIsPresent(session.roomId, identity)) {
+    response.status(409).json({ error: 'Участник уже не подключён к комнате.' });
+    return;
+  }
+  message.reactions ??= {};
+  const identities = message.reactions[emoji] ?? [];
+  const position = identities.indexOf(identity);
+  if (position >= 0) identities.splice(position, 1);
+  else if (identities.length < 50) identities.push(identity);
+  else {
+    response.status(429).json({ error: 'Для этой реакции достигнут лимит.' });
+    return;
+  }
+  if (identities.length) message.reactions[emoji] = identities;
+  else delete message.reactions[emoji];
+  await saveChatMessages();
+  response.json(toChatResponse(message, identity));
+});
+
+function isValidReactions(reactions: unknown): reactions is Record<string, string[]> {
+  return Boolean(reactions && typeof reactions === 'object' && !Array.isArray(reactions)
+    && Object.entries(reactions).every(([emoji, identities]) => allowedChatReactions.has(emoji)
+      && Array.isArray(identities) && identities.length <= 50
+      && identities.every((identity) => typeof identity === 'string' && identity.length > 0 && identity.length <= 100)));
+}
+
+function hasExpectedImageSignature(mimeType: string, image: Buffer) {
+  if (mimeType === 'image/jpeg') return image.length >= 3 && image[0] === 0xff && image[1] === 0xd8 && image[2] === 0xff;
+  if (mimeType === 'image/png') return image.length >= 8 && image.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (mimeType === 'image/webp') return image.length >= 12 && image.toString('ascii', 0, 4) === 'RIFF' && image.toString('ascii', 8, 12) === 'WEBP';
+  if (mimeType === 'image/gif') {
+    const signature = image.toString('ascii', 0, 6);
+    return signature === 'GIF87a' || signature === 'GIF89a';
+  }
+  return false;
+}
+
+function toChatResponse(message: StoredChatMessage, identity?: string) {
+  const reactions = Object.entries(message.reactions ?? {}).map(([emoji, identities]) => ({ emoji, count: identities.length, own: Boolean(identity && identities.includes(identity)) }));
+  return { id: message.id, author: message.author, text: message.text, sentAt: message.sentAt, imageUrl: message.imageFileName ? `/api/chat-images/${message.imageFileName}` : undefined, own: Boolean(identity && message.identity === identity), reactions };
 }
 
 app.post('/api/connection-details', async (request, response) => {
+  if (!allowRequest(request, response, 'connection-details', 20, 60 * 1000)) return;
   const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
   const roomName = typeof request.body?.roomId === 'string' ? request.body.roomId : '';
 
@@ -309,7 +647,7 @@ app.post('/api/connection-details', async (request, response) => {
   const token = new AccessToken(apiKey, apiSecret, {
     identity,
     name,
-    ttl: '2h',
+    ttl: '12h',
   });
 
   token.addGrant({
@@ -321,13 +659,23 @@ app.post('/api/connection-details', async (request, response) => {
     canUpdateOwnMetadata: true,
   });
 
-  response.json({ token: await token.toJwt(), serverUrl: livekitUrl, identity });
+  const appToken = createAppSessionToken({ identity, roomId: roomName, expiresAt: Date.now() + appSessionTtlMs });
+  response.json({ token: await token.toJwt(), appToken, serverUrl: livekitUrl, identity });
 });
 
 const staticDirectory = path.join(process.cwd(), 'dist');
 app.use('/api/chat-images', express.static(chatImagesDirectory, { fallthrough: false, maxAge: '1d' }));
 app.use(express.static(staticDirectory));
 app.get('/*splat', (_request, response) => response.sendFile(path.join(staticDirectory, 'index.html')));
+app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
+  if (response.headersSent) {
+    next(error);
+    return;
+  }
+  const status = error instanceof URIError || (typeof error === 'object' && error !== null && 'type' in error && (error as { type?: unknown }).type === 'entity.parse.failed') ? 400 : 500;
+  if (status === 500) console.error('Unhandled API error', error);
+  response.status(status).json({ error: status === 400 ? 'Некорректный запрос.' : 'Внутренняя ошибка сервера.' });
+});
 
 app.listen(port, '0.0.0.0', () => {
   console.log(`Call app is listening on http://localhost:${port}`);

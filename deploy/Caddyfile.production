@@ -11,7 +11,9 @@ http://{$PUBLIC_IP} {
     file_server
   }
 
-  redir https://{host}{uri} permanent
+  handle {
+    redir https://{host}{uri} permanent
+  }
 }
 
 https://{$PUBLIC_IP} {

@@ -1,0 +1,14 @@
+.git
+.env
+.keys
+.caddy-data
+.caddy-config
+node_modules
+.pnpm-store
+dist
+dist-server
+data
+logs
+*.log
+*.tar
+*.tar.gz

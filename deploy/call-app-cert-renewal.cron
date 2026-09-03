@@ -1,0 +1,4 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+17 3,15 * * * root /opt/call-app/deploy/renew-ip-certificate.sh >> /var/log/call-app-cert-renewal.log 2>&1

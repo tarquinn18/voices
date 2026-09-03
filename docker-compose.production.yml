@@ -13,15 +13,34 @@ services:
       LIVEKIT_INTERNAL_URL: http://livekit:7880
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      ADMIN_PIN: ${ADMIN_PIN}
       CHAT_DATA_PATH: /app/data/chat.json
     volumes:
       - chat-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       - livekit
 
   livekit:
     image: livekit/livekit-server:v1.9
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
     command: --node-ip ${LIVEKIT_NODE_IP}
     environment:
       LIVEKIT_CONFIG: |
@@ -42,6 +61,11 @@ services:
   caddy:
     image: caddy:2.10-alpine
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - app
       - livekit

@@ -1,5 +1,5 @@
-import { StrictMode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ClipboardEvent, CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ClipboardEvent, ComponentProps, CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ControlBar,
@@ -11,17 +11,20 @@ import {
   useRoomContext,
   useTracks,
 } from '@livekit/components-react';
-import type { TrackReferenceOrPlaceholder } from '@livekit/components-core';
-import { isRemoteParticipant, RoomEvent, Track } from 'livekit-client';
-import type { Participant, Room as LiveKitClientRoom } from 'livekit-client';
+import { AudioPresets, ConnectionState, isRemoteParticipant, LocalAudioTrack, RoomEvent, Track } from 'livekit-client';
+import type { Participant, RemoteParticipant, Room as LiveKitClientRoom } from 'livekit-client';
 import '@livekit/components-styles';
 import './styles.css';
+import { prepareRnnoise, RnnoiseAudioProcessor } from './rnnoiseProcessor';
 
 type RoomInfo = { id: string; name: string };
-type ConnectionDetails = { token: string; serverUrl: string; identity: string };
+type ConnectionDetails = { token: string; appToken: string; serverUrl: string; identity: string };
 type ActiveConnection = ConnectionDetails & { room: RoomInfo; name: string };
-type ChatMessage = { id: string; author: string; text: string; sentAt: number; imageUrl?: string; own?: boolean };
+type ChatReaction = { emoji: string; count: number; own: boolean };
+type ChatMessage = { id: string; author: string; text: string; sentAt: number; imageUrl?: string; own?: boolean; reactions?: ChatReaction[] };
+type AdminParticipant = { identity: string; name: string };
 type NetworkQuality = 'unknown' | 'excellent' | 'good' | 'poor' | 'reconnecting';
+type TrackReferenceOrPlaceholder = ComponentProps<typeof VideoTrack>['trackRef'];
 type VisualParticipant = {
   id: string;
   label?: string;
@@ -33,7 +36,11 @@ type VisualParticipant = {
 const ROOM_PARTICIPANT_LIMIT = 9;
 const DEBUG_NAMES = ['Вера', 'Денис', 'Елена', 'Марк', 'Ника', 'Олег', 'Саша', 'Юлия'];
 const DEBUG_USER_NAME = 'Андрей Сергеевич';
+const CAMERA_PREFERENCE_MIGRATION_KEY = 'call-app.camera-preference-v3';
 const SUGGESTED_NAMES = ['Алексей', 'Вера', 'Денис', 'Елена', 'Марк', 'Ника', 'Олег', 'Саша', 'Юлия'];
+const CHAT_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '😡', '🎲', '🔥', '👏', '💯', '🤔', '👀', '🙏', '✅', '❌', '⚔️', '✨', '💀', '🤡', '🍿', '🐱', '🎉'];
+const participantVolumeByIdentity = new Map<string, number>();
+const participantVolumeByName = new Map<string, number>(loadSavedParticipantVolumes());
 const ROOMS: RoomInfo[] = [
   { id: 'room-1', name: 'Магическое место' },
   { id: 'room-2', name: 'Гостиница «У Рина с Ралом»' },
@@ -42,12 +49,32 @@ const ROOMS: RoomInfo[] = [
   { id: 'room-5', name: 'Комната отдыха в ярости' },
   { id: 'room-6', name: 'Зеленая дверь в белой стене' },
 ];
+
+function loadSavedParticipantVolumes() {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem('call-app.participant-volumes') ?? '{}') as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [] as Array<[string, number]>;
+    return Object.entries(raw).filter((entry): entry is [string, number] => typeof entry[0] === 'string' && entry[0].length <= 32 && typeof entry[1] === 'number' && entry[1] >= 0 && entry[1] <= 1);
+  } catch {
+    return [] as Array<[string, number]>;
+  }
+}
+
+function saveParticipantVolume(name: string, volume: number) {
+  if (!name || name.length > 32) return;
+  participantVolumeByName.set(name, volume);
+  try {
+    window.localStorage.setItem('call-app.participant-volumes', JSON.stringify(Object.fromEntries(participantVolumeByName)));
+  } catch {
+    // Volume only affects this browser, so persistence failure should not affect the call.
+  }
+}
 function roomFromUrl() {
   const roomId = new URLSearchParams(window.location.search).get('room');
   return ROOMS.find((room) => room.id === roomId) ?? ROOMS[0];
 }
 
-function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSuppressionChange }: { currentRoom: RoomInfo; identity: string; name: string; noiseSuppression: boolean; onNoiseSuppressionChange: (value: boolean) => void }) {
+function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, onNoiseSuppressionChange, onMusicModeChange, onCameraPreferenceChange, onMicrophonePreferenceChange, onRnnoiseActiveChange }: { currentRoom: RoomInfo; appToken: string; name: string; noiseSuppression: boolean; musicMode: boolean; onNoiseSuppressionChange: (value: boolean) => void; onMusicModeChange: (value: boolean) => void; onCameraPreferenceChange: (value: boolean) => void; onMicrophonePreferenceChange: (value: boolean) => void; onRnnoiseActiveChange: (value: boolean) => void }) {
   const room = useRoomContext();
   const { localParticipant } = useLocalParticipant();
   const tracks = useTracks([Track.Source.Camera]);
@@ -69,8 +96,26 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
   const [sidePanelWidth, setSidePanelWidth] = useState<number | null>(null);
   const [nameEditorOpen, setNameEditorOpen] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminPin, setAdminPin] = useState('');
+  const [adminAuthorized, setAdminAuthorized] = useState(false);
+  const [adminParticipants, setAdminParticipants] = useState<AdminParticipant[]>([]);
+  const [rnnoiseReady, setRnnoiseReady] = useState(false);
+  const [rnnoiseActive, setRnnoiseActive] = useState(false);
+  const [rnnoiseUnavailable, setRnnoiseUnavailable] = useState(false);
+  const adminClickCountRef = useRef(0);
+  const adminClickResetRef = useRef<number | undefined>(undefined);
   const screenShareClaimedRef = useRef(false);
+  const musicModeClaimedRef = useRef(false);
+  const noiseSuppressionBeforeMusicRef = useRef(noiseSuppression);
+  const rnnoiseSwitchingRef = useRef(false);
+  const internalMicrophoneRestartRef = useRef(false);
+  const cameraWasEnabledRef = useRef(false);
   const chatOpenRef = useRef(false);
+  const chatRefreshTimerRef = useRef<number | undefined>(undefined);
+  const authorizedHeaders = useMemo(() => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${appToken}` }), [appToken]);
+  const publishDefaults = room.options.publishDefaults ?? (room.options.publishDefaults = {});
+  const mutableRoomOptions = room.options as typeof room.options & { stopMicTrackOnMute?: boolean };
 
   const orderedTracks = useMemo(
     () => [...tracks].sort((first, second) => Number(Boolean(second.participant.isLocal)) - Number(Boolean(first.participant.isLocal))),
@@ -149,9 +194,9 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
   }, [selectedParticipantId, selectedParticipant]);
 
   useEffect(() => {
-    const showDeviceError = (error: Error) => setDeviceError(`Не удалось получить доступ к камере или микрофону: ${error.message}`);
+    const showDeviceError = (error: Error, kind?: MediaDeviceKind) => setDeviceError(`Не удалось переключить ${kind === 'audioinput' ? 'микрофон' : kind === 'videoinput' ? 'камеру' : 'устройство'}: ${error.message}`);
     room.on(RoomEvent.MediaDevicesError, showDeviceError);
-    return () => room.off(RoomEvent.MediaDevicesError, showDeviceError);
+    return () => { room.off(RoomEvent.MediaDevicesError, showDeviceError); };
   }, [room]);
 
   useEffect(() => {
@@ -164,8 +209,8 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     const report = (event: string, detail = '') => {
       void fetch('/api/telemetry', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: currentRoom.id, identity, event, detail }),
+        headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id, event, detail }),
         keepalive: true,
       }).catch(() => undefined);
     };
@@ -174,7 +219,8 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     const onDisconnected = (reason?: unknown) => report('disconnected', String(reason ?? 'unknown'));
     const onOffline = () => report('browser-offline');
     const onOnline = () => report('browser-online');
-    const onMediaDevicesError = (error: Error) => report('media-devices-error', error.message);
+    const onMediaDevicesError = (error: Error, kind?: MediaDeviceKind) => report('media-devices-error', `${kind ?? 'unknown'}:${error.name}:${error.message}`);
+    const onActiveDeviceChanged = (kind: MediaDeviceKind) => report('active-device-changed', kind);
     const onConnectionQualityChanged = (quality: string, participant?: Participant) => {
       if (!participant || participant.isLocal) {
         setNetworkQuality(normalizeNetworkQuality(quality));
@@ -188,6 +234,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     room.on(RoomEvent.Reconnected, onReconnected);
     room.on(RoomEvent.Disconnected, onDisconnected);
     room.on(RoomEvent.MediaDevicesError, onMediaDevicesError);
+    room.on(RoomEvent.ActiveDeviceChanged, onActiveDeviceChanged);
     room.on(RoomEvent.ConnectionQualityChanged, onConnectionQualityChanged);
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
@@ -196,63 +243,65 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
       room.off(RoomEvent.Reconnected, onReconnected);
       room.off(RoomEvent.Disconnected, onDisconnected);
       room.off(RoomEvent.MediaDevicesError, onMediaDevicesError);
+      room.off(RoomEvent.ActiveDeviceChanged, onActiveDeviceChanged);
       room.off(RoomEvent.ConnectionQualityChanged, onConnectionQualityChanged);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [room, currentRoom.id, identity]);
+  }, [room, currentRoom.id, authorizedHeaders]);
 
-  useEffect(() => {
-    void room.switchActiveDevice('audioinput', 'default').catch(() => {
-      // Some browsers do not expose the special "default" id; their own default remains selected.
+  const refreshChat = useCallback(async (countUnread = false) => {
+    const response = await fetch(`/api/chat?roomId=${encodeURIComponent(currentRoom.id)}`, { headers: authorizedHeaders });
+    if (!response.ok) throw new Error('Не удалось загрузить сообщения.');
+    const { messages } = await response.json() as { messages: ChatMessage[] };
+    setChatMessages((currentMessages) => {
+      if (countUnread && !chatOpenRef.current) {
+        const currentIds = new Set(currentMessages.map((message) => message.id));
+        const incomingCount = messages.filter((message) => !message.own && !currentIds.has(message.id)).length;
+        if (incomingCount) setUnreadCount((count) => count + incomingCount);
+      }
+      return messages.sort((first, second) => first.sentAt - second.sentAt).slice(-100);
     });
-  }, [room]);
+  }, [authorizedHeaders, currentRoom.id]);
+
+  const scheduleChatRefresh = useCallback(() => {
+    if (chatRefreshTimerRef.current !== undefined) return;
+    chatRefreshTimerRef.current = window.setTimeout(() => {
+      chatRefreshTimerRef.current = undefined;
+      void refreshChat(true).catch(() => undefined);
+    }, 1000);
+  }, [refreshChat]);
 
   useEffect(() => {
     let cancelled = false;
-    void fetch(`/api/chat?roomId=${encodeURIComponent(currentRoom.id)}`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error('Не удалось загрузить сообщения.');
-        return response.json() as Promise<{ messages: ChatMessage[] }>;
-      })
-      .then(({ messages }) => {
-        if (cancelled) return;
-        setChatMessages((currentMessages) => {
-          const byId = new Map(currentMessages.map((message) => [message.id, message]));
-          messages.forEach((message) => byId.set(message.id, message));
-          return [...byId.values()].sort((first, second) => first.sentAt - second.sentAt).slice(-100);
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setDeviceError('Не удалось загрузить историю чата.');
-      });
-    return () => { cancelled = true; };
-  }, [currentRoom.id]);
+    void refreshChat().catch(() => { if (!cancelled) setDeviceError('Не удалось загрузить историю чата.'); });
+    const interval = window.setInterval(() => {
+      if (!cancelled) void refreshChat(true).catch(() => undefined);
+    }, 10_000);
+    return () => { cancelled = true; window.clearInterval(interval); };
+  }, [refreshChat]);
 
   useEffect(() => {
     const onDataReceived = (payload: Uint8Array, participant?: Participant) => {
+      if (payload.byteLength > 256) return;
       try {
-        const payloadObject = JSON.parse(new TextDecoder().decode(payload)) as ChatMessage & { type?: string; identity?: string };
-        if (payloadObject.type === 'chat-delete' && participant && payloadObject.identity === participant.identity && typeof payloadObject.id === 'string') {
-          setChatMessages((messages) => messages.filter((message) => message.id !== payloadObject.id));
-          return;
+        const payloadObject = JSON.parse(new TextDecoder().decode(payload)) as { type?: unknown };
+        // The data channel is only a low-latency invalidation signal. Message
+        // contents always come from the authenticated server API.
+        if (participant && ['chat-sync', 'chat', 'chat-delete', 'chat-reaction'].includes(String(payloadObject.type))) {
+          scheduleChatRefresh();
         }
-        if (payloadObject.type !== 'chat' || !participant || typeof payloadObject.text !== 'string') return;
-        setChatMessages((messages) => [...messages, {
-          id: payloadObject.id,
-          author: participant.name || participant.identity,
-          text: payloadObject.text,
-          sentAt: payloadObject.sentAt,
-          imageUrl: payloadObject.imageUrl,
-        }].slice(-100));
-        if (!chatOpenRef.current) setUnreadCount((count) => count + 1);
       } catch {
         // Other features can use the same data channel; messages not belonging to chat are ignored.
       }
     };
     room.on(RoomEvent.DataReceived, onDataReceived);
-    return () => room.off(RoomEvent.DataReceived, onDataReceived);
-  }, [room]);
+    return () => {
+      room.off(RoomEvent.DataReceived, onDataReceived);
+      window.clearTimeout(chatRefreshTimerRef.current);
+      chatRefreshTimerRef.current = undefined;
+    };
+  }, [room, scheduleChatRefresh]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -266,12 +315,27 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     try {
       await fetch('/api/screen-share/release', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: currentRoom.id, identity }),
+        headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id }),
         keepalive,
       });
     } catch {
       // The temporary lock expires server-side if the connection disappears unexpectedly.
+    }
+  }
+
+  async function releaseMusicMode(keepalive = false) {
+    if (!musicModeClaimedRef.current) return;
+    musicModeClaimedRef.current = false;
+    try {
+      await fetch('/api/music-mode/release', {
+        method: 'POST',
+        headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id }),
+        keepalive,
+      });
+    } catch {
+      // The server-side lock also has a finite expiry for unexpected browser closes.
     }
   }
 
@@ -283,8 +347,101 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     return () => {
       room.off(RoomEvent.LocalTrackUnpublished, onLocalTrackUnpublished);
       void releaseScreenShare(true);
+      void releaseMusicMode(true);
     };
-  }, [room, localParticipant, currentRoom.id, identity]);
+  }, [room, localParticipant, currentRoom.id]);
+
+  useEffect(() => {
+    if (!screenShareClaimed) return;
+    let consecutiveFailures = 0;
+    const renew = async () => {
+      try {
+        const response = await fetch('/api/screen-share/claim', { method: 'POST', headers: authorizedHeaders, body: JSON.stringify({ roomId: currentRoom.id }) });
+        if (response.ok) {
+          consecutiveFailures = 0;
+          return;
+        }
+        consecutiveFailures += 1;
+        if (response.status === 409 || response.status === 401 || consecutiveFailures >= 2) {
+          screenShareClaimedRef.current = false;
+          setScreenShareClaimed(false);
+          await localParticipant.setScreenShareEnabled(false).catch(() => undefined);
+          setDeviceError('Демонстрация остановлена: сервер не смог продлить блокировку.');
+        }
+      } catch {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 2) setDeviceError('Не удаётся продлить блокировку демонстрации. Проверьте соединение.');
+      }
+    };
+    const interval = window.setInterval(() => void renew(), 60_000);
+    return () => window.clearInterval(interval);
+  }, [screenShareClaimed, authorizedHeaders, currentRoom.id, localParticipant]);
+
+  useEffect(() => {
+    if (!musicMode || !musicModeClaimedRef.current) return;
+    let consecutiveFailures = 0;
+    const renew = async () => {
+      try {
+        const response = await fetch('/api/music-mode/claim', { method: 'POST', headers: authorizedHeaders, body: JSON.stringify({ roomId: currentRoom.id }) });
+        if (response.ok) {
+          consecutiveFailures = 0;
+          return;
+        }
+        consecutiveFailures += 1;
+        if (response.status === 409 || response.status === 401 || consecutiveFailures >= 2) {
+          musicModeClaimedRef.current = false;
+          publishDefaults.audioPreset = AudioPresets.music;
+          publishDefaults.forceStereo = false;
+          onMusicModeChange(false);
+          onNoiseSuppressionChange(noiseSuppressionBeforeMusicRef.current);
+          await configureNoiseProcessing(noiseSuppressionBeforeMusicRef.current).catch(() => undefined);
+          setDeviceError('Режим Кенку выключен: сервер не смог продлить блокировку.');
+        }
+      } catch {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 2) setDeviceError('Не удаётся продлить блокировку режима Кенку. Проверьте соединение.');
+      }
+    };
+    const interval = window.setInterval(() => void renew(), 60_000);
+    return () => window.clearInterval(interval);
+  }, [musicMode, authorizedHeaders, currentRoom.id, room, publishDefaults, onMusicModeChange, onNoiseSuppressionChange]);
+
+  useEffect(() => {
+    // Some Chromium builds report camera control as mute/unmute, others as a
+    // publication change. Reading the participant's effective state avoids
+    // coupling preference persistence to either implementation.
+    const syncCameraPreference = () => {
+      if (localParticipant.isCameraEnabled) {
+        cameraWasEnabledRef.current = true;
+        onCameraPreferenceChange(true);
+      } else if (cameraWasEnabledRef.current) {
+        onCameraPreferenceChange(false);
+      }
+    };
+    const interval = window.setInterval(syncCameraPreference, 350);
+    syncCameraPreference();
+    return () => window.clearInterval(interval);
+  }, [localParticipant, onCameraPreferenceChange]);
+
+  useEffect(() => {
+    const onLocalTrackPublished = (publication: { source: Track.Source }) => {
+      if (publication.source === Track.Source.Microphone) onMicrophonePreferenceChange(true);
+    };
+    const onTrackMuted = (publication: { source: Track.Source }, participant: { isLocal: boolean }) => {
+      if (participant.isLocal && publication.source === Track.Source.Microphone && !internalMicrophoneRestartRef.current) onMicrophonePreferenceChange(false);
+    };
+    const onTrackUnmuted = (publication: { source: Track.Source }, participant: { isLocal: boolean }) => {
+      if (participant.isLocal && publication.source === Track.Source.Microphone && !internalMicrophoneRestartRef.current) onMicrophonePreferenceChange(true);
+    };
+    room.on(RoomEvent.LocalTrackPublished, onLocalTrackPublished);
+    room.on(RoomEvent.TrackMuted, onTrackMuted);
+    room.on(RoomEvent.TrackUnmuted, onTrackUnmuted);
+    return () => {
+      room.off(RoomEvent.LocalTrackPublished, onLocalTrackPublished);
+      room.off(RoomEvent.TrackMuted, onTrackMuted);
+      room.off(RoomEvent.TrackUnmuted, onTrackUnmuted);
+    };
+  }, [room, onMicrophonePreferenceChange]);
 
   useEffect(() => {
     const isTextInput = (target: EventTarget | null) => target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
@@ -297,17 +454,167 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [localParticipant]);
 
+  const rnnoiseAvailableForRoom = currentRoom.id === 'room-5';
+
+  useEffect(() => {
+    if (!rnnoiseAvailableForRoom) return;
+    let cancelled = false;
+    void prepareRnnoise()
+      .then(() => { if (!cancelled) setRnnoiseReady(true); })
+      .catch((error) => {
+        if (cancelled) return;
+        const detail = error instanceof Error ? error.message : String(error);
+        setRnnoiseReady(false);
+        setRnnoiseUnavailable(true);
+        console.warn('RNNoise is unavailable; using browser noise suppression instead.', error);
+        void fetch('/api/telemetry', {
+          method: 'POST', headers: authorizedHeaders,
+          body: JSON.stringify({ roomId: currentRoom.id, event: 'rnnoise-error', detail }),
+          keepalive: true,
+        }).catch(() => undefined);
+      });
+    return () => { cancelled = true; };
+  }, [rnnoiseAvailableForRoom, authorizedHeaders, currentRoom.id]);
+
+  function setRnnoiseActiveState(value: boolean) {
+    setRnnoiseActive(value);
+    onRnnoiseActiveChange(value);
+  }
+
+  async function stopRnnoise() {
+    const publication = localParticipant.getTrackPublication(Track.Source.Microphone);
+    if (publication?.track instanceof LocalAudioTrack && publication.track.getProcessor()) await publication.track.stopProcessor();
+    setRnnoiseActiveState(false);
+  }
+
+  async function startRnnoise() {
+    if (!rnnoiseAvailableForRoom || !rnnoiseReady || musicMode || !noiseSuppression || !localParticipant.isMicrophoneEnabled) return;
+    const publication = localParticipant.getTrackPublication(Track.Source.Microphone);
+    if (!(publication?.track instanceof LocalAudioTrack)) return;
+    if (publication.track.getProcessor() instanceof RnnoiseAudioProcessor) {
+      setRnnoiseActiveState(true);
+      return;
+    }
+    try {
+      // RNNoise replaces browser suppression and AGC. Echo cancellation is a
+      // separate problem and remains useful when speakers are active.
+      await publication.track.mediaStreamTrack.applyConstraints({
+        noiseSuppression: false,
+        autoGainControl: false,
+        echoCancellation: true,
+      });
+      await publication.track.setProcessor(new RnnoiseAudioProcessor());
+      setRnnoiseActiveState(true);
+    } catch (error) {
+      await publication.track.mediaStreamTrack.applyConstraints({
+        noiseSuppression: true,
+        autoGainControl: true,
+        echoCancellation: true,
+      }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async function restartMicrophone(captureOptions: { noiseSuppression: boolean; echoCancellation: boolean; autoGainControl: boolean; channelCount?: number }) {
+    if (!localParticipant.isMicrophoneEnabled) return;
+    const previousStopOnMute = mutableRoomOptions.stopMicTrackOnMute;
+    mutableRoomOptions.stopMicTrackOnMute = true;
+    internalMicrophoneRestartRef.current = true;
+    try {
+      await localParticipant.setMicrophoneEnabled(false);
+      await localParticipant.setMicrophoneEnabled(true, captureOptions);
+    } finally {
+      mutableRoomOptions.stopMicTrackOnMute = previousStopOnMute;
+      window.setTimeout(() => { internalMicrophoneRestartRef.current = false; }, 0);
+    }
+  }
+
+  async function configureNoiseProcessing(enabled: boolean) {
+    const useRnnoise = enabled && rnnoiseAvailableForRoom && rnnoiseReady && !musicMode;
+    // Attaching a processor directly keeps the already-published microphone
+    // alive. Recreating it here caused LiveKit to re-fire its publication
+    // event and made the RNNoise state oscillate in the UI.
+    if (useRnnoise) {
+      await startRnnoise();
+      return;
+    }
+    await stopRnnoise();
+    await restartMicrophone({
+      noiseSuppression: enabled,
+      echoCancellation: enabled,
+      autoGainControl: enabled,
+    });
+  }
+
+  useEffect(() => {
+    if (!rnnoiseReady || !noiseSuppression || musicMode || !rnnoiseAvailableForRoom || !localParticipant.isMicrophoneEnabled || rnnoiseActive || rnnoiseSwitchingRef.current) return;
+    rnnoiseSwitchingRef.current = true;
+    void configureNoiseProcessing(true)
+      .catch((error) => setDeviceError(`Не удалось включить экспериментальный шумодав: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`))
+      .finally(() => { rnnoiseSwitchingRef.current = false; });
+  }, [rnnoiseReady, noiseSuppression, musicMode, rnnoiseAvailableForRoom, localParticipant, localParticipant.isMicrophoneEnabled, rnnoiseActive]);
+
+  useEffect(() => {
+    const onLocalTrackPublished = () => {
+      if (rnnoiseReady && noiseSuppression && !musicMode && rnnoiseAvailableForRoom) void startRnnoise();
+    };
+    room.on(RoomEvent.LocalTrackPublished, onLocalTrackPublished);
+    return () => { room.off(RoomEvent.LocalTrackPublished, onLocalTrackPublished); };
+  }, [room, rnnoiseReady, noiseSuppression, musicMode, rnnoiseAvailableForRoom, localParticipant]);
+
   async function toggleNoiseSuppression() {
     const nextValue = !noiseSuppression;
-    const wasMicrophoneEnabled = localParticipant.isMicrophoneEnabled;
     try {
-      if (wasMicrophoneEnabled) await localParticipant.setMicrophoneEnabled(false);
       onNoiseSuppressionChange(nextValue);
-      if (wasMicrophoneEnabled) {
-        await localParticipant.setMicrophoneEnabled(true, { noiseSuppression: nextValue, echoCancellation: nextValue, autoGainControl: nextValue });
-      }
+      await configureNoiseProcessing(nextValue);
     } catch (error) {
       setDeviceError(`Не удалось изменить шумоподавление: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
+    }
+  }
+
+  async function toggleMusicMode() {
+    const nextValue = !musicMode;
+    const previousPreset = publishDefaults.audioPreset;
+    const previousForceStereo = publishDefaults.forceStereo;
+    const previousNoiseSuppression = noiseSuppression;
+    try {
+      if (nextValue) {
+        const response = await fetch('/api/music-mode/claim', {
+          method: 'POST', headers: authorizedHeaders, body: JSON.stringify({ roomId: currentRoom.id }),
+        });
+        const body = await response.json() as { error?: string };
+        if (!response.ok) throw new Error(body.error ?? 'Не удалось включить режим музыки.');
+        musicModeClaimedRef.current = true;
+      }
+      publishDefaults.audioPreset = nextValue ? AudioPresets.musicHighQualityStereo : AudioPresets.music;
+      publishDefaults.forceStereo = nextValue;
+      if (nextValue) await stopRnnoise();
+      if (nextValue) {
+        noiseSuppressionBeforeMusicRef.current = noiseSuppression;
+        onNoiseSuppressionChange(false);
+      } else {
+        onNoiseSuppressionChange(noiseSuppressionBeforeMusicRef.current);
+      }
+      onMusicModeChange(nextValue);
+      const enableNoiseProcessing = nextValue ? false : noiseSuppressionBeforeMusicRef.current;
+      if (nextValue) {
+        await restartMicrophone({ noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 2 });
+      } else {
+        await configureNoiseProcessing(enableNoiseProcessing);
+      }
+      if (!nextValue) await releaseMusicMode();
+    } catch (error) {
+      publishDefaults.audioPreset = previousPreset;
+      publishDefaults.forceStereo = previousForceStereo;
+      onNoiseSuppressionChange(previousNoiseSuppression);
+      onMusicModeChange(musicMode);
+      if (nextValue) {
+        await releaseMusicMode();
+        await configureNoiseProcessing(previousNoiseSuppression).catch(() => undefined);
+      } else {
+        await restartMicrophone({ noiseSuppression: false, echoCancellation: false, autoGainControl: false, channelCount: 2 }).catch(() => undefined);
+      }
+      setDeviceError(`Не удалось изменить режим музыки: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
     }
   }
 
@@ -322,7 +629,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
       await localParticipant.setName(nextName);
       void fetch('/api/remembered-name', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authorizedHeaders,
         body: JSON.stringify({ name: nextName }),
       });
       setNameEditorOpen(false);
@@ -330,6 +637,40 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
       setDeviceError(`Не удалось изменить имя: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
     }
   }
+
+  function handleRoomTitleClick() {
+    adminClickCountRef.current += 1;
+    window.clearTimeout(adminClickResetRef.current);
+    adminClickResetRef.current = window.setTimeout(() => { adminClickCountRef.current = 0; }, 1600);
+    if (adminClickCountRef.current >= 5) {
+      adminClickCountRef.current = 0;
+      setAdminOpen(true);
+    }
+  }
+
+  const adminHeaders = { ...authorizedHeaders, 'x-admin-pin': adminPin };
+  async function loadAdminParticipants() {
+    const response = await fetch(`/api/admin/participants?roomId=${encodeURIComponent(currentRoom.id)}`, { headers: adminHeaders });
+    const body = await response.json() as { participants?: AdminParticipant[]; error?: string };
+    if (!response.ok) throw new Error(body.error ?? 'Не удалось получить список участников.');
+    setAdminParticipants(body.participants ?? []);
+  }
+  async function verifyAdmin(event: React.FormEvent) {
+    event.preventDefault();
+    try {
+      const response = await fetch('/api/admin/verify', { method: 'POST', headers: adminHeaders });
+      if (!response.ok) throw new Error('Неверный PIN или слишком много попыток.');
+      setAdminAuthorized(true);
+      await loadAdminParticipants();
+    } catch (error) { setDeviceError(error instanceof Error ? error.message : 'Не удалось открыть панель.'); }
+  }
+  async function removeAdminParticipant(target: AdminParticipant) {
+    if (!window.confirm(`Отключить «${target.name}» от комнаты?`)) return;
+    const response = await fetch('/api/admin/remove-participant', { method: 'POST', headers: adminHeaders, body: JSON.stringify({ roomId: currentRoom.id, targetIdentity: target.identity }) });
+    if (!response.ok) { setDeviceError('Не удалось отключить участника.'); return; }
+    setAdminParticipants((participants) => participants.filter((participant) => participant.identity !== target.identity));
+  }
+
 
   function addDebugParticipant() {
     if (!orderedTracks.some((track) => track.participant.isLocal)) {
@@ -357,8 +698,8 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
       }
       const response = await fetch('/api/screen-share/claim', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: currentRoom.id, identity }),
+        headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id }),
       });
       const body = await response.json() as { error?: string };
       if (!response.ok) throw new Error(body.error ?? 'Не удалось начать демонстрацию.');
@@ -379,8 +720,8 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: currentRoom.id, identity, name: localParticipant.name || localParticipant.identity, text }),
+        headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id, text }),
       });
       const storedMessage = await response.json() as ChatMessage & { error?: string };
       if (!response.ok) throw new Error(storedMessage.error ?? 'Не удалось сохранить сообщение.');
@@ -395,27 +736,43 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     try {
       const response = await fetch(`/api/chat/${encodeURIComponent(message.id)}`, {
         method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identity }),
+        headers: authorizedHeaders,
       });
       if (!response.ok) {
         const body = await response.json() as { error?: string };
         throw new Error(body.error ?? 'Не удалось удалить сообщение.');
       }
-      await localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ type: 'chat-delete', id: message.id, identity })), { reliable: true, topic: 'chat' });
+      await notifyChatChanged().catch(() => undefined);
       setChatMessages((messages) => messages.filter((item) => item.id !== message.id));
     } catch (error) {
       setDeviceError(`Не удалось удалить сообщение: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
     }
   }
 
-  async function publishStoredChatMessage(storedMessage: ChatMessage) {
-    const message: ChatMessage & { type: 'chat' } = { ...storedMessage, type: 'chat' };
-    await localParticipant.publishData(new TextEncoder().encode(JSON.stringify(message)), { reliable: true, topic: 'chat' });
-    setChatMessages((messages) => [...messages, { ...message, own: true }].slice(-100));
+  async function toggleChatReaction(message: ChatMessage, emoji: string) {
+    try {
+      const response = await fetch(`/api/chat/${encodeURIComponent(message.id)}/reactions`, {
+        method: 'POST', headers: authorizedHeaders, body: JSON.stringify({ emoji }),
+      });
+      const storedMessage = await response.json() as ChatMessage & { error?: string };
+      if (!response.ok) throw new Error(storedMessage.error ?? 'Не удалось поставить реакцию.');
+      setChatMessages((messages) => messages.map((item) => item.id === storedMessage.id ? { ...item, reactions: storedMessage.reactions } : item));
+      await notifyChatChanged().catch(() => undefined);
+    } catch (error) {
+      setDeviceError(`Не удалось поставить реакцию: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
+    }
   }
 
-  async function pasteChatImage(event: ClipboardEvent<HTMLInputElement>) {
+  async function publishStoredChatMessage(storedMessage: ChatMessage) {
+    setChatMessages((messages) => [...messages.filter((message) => message.id !== storedMessage.id), { ...storedMessage, own: true }].sort((first, second) => first.sentAt - second.sentAt).slice(-100));
+    await notifyChatChanged().catch(() => undefined);
+  }
+
+  async function notifyChatChanged() {
+    await localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ type: 'chat-sync' })), { reliable: true, topic: 'chat' });
+  }
+
+  async function pasteChatImage(event: ClipboardEvent<HTMLTextAreaElement>) {
     const imageItem = [...event.clipboardData.items].find((item) => item.type.startsWith('image/'));
     if (!imageItem) return;
     event.preventDefault();
@@ -434,8 +791,8 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
         reader.readAsDataURL(image);
       });
       const response = await fetch('/api/chat/image', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId: currentRoom.id, identity, name: localParticipant.name || localParticipant.identity, dataUrl }),
+        method: 'POST', headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id, dataUrl }),
       });
       const storedMessage = await response.json() as ChatMessage & { error?: string };
       if (!response.ok) throw new Error(storedMessage.error ?? 'Не удалось сохранить картинку.');
@@ -449,14 +806,17 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
     <main className="conference">
       <header>
         <div>
-          <h1>{currentRoom.name}</h1>
+          <h1 onClick={handleRoomTitleClick}>{currentRoom.name}</h1>
         </div>
         <div className="room-actions">
           <span className={`network-quality network-quality--${networkQuality}`} title={`Качество сети: ${networkQuality === 'excellent' ? 'отличное' : networkQuality === 'good' ? 'нормальное' : networkQuality === 'poor' ? 'плохое' : networkQuality === 'reconnecting' ? 'переподключение' : 'определяется'}`}>
             <NetworkIcon quality={networkQuality} />
           </span>
-          <button type="button" className={`noise-toggle${noiseSuppression ? ' is-on' : ''}`} onClick={() => void toggleNoiseSuppression()}>
-            Шумодав: {noiseSuppression ? 'вкл' : 'выкл'}
+          <button type="button" className={`noise-toggle${noiseSuppression ? ' is-on' : ''}`} onClick={() => void toggleNoiseSuppression()} disabled={musicMode}>
+            Шумодав{rnnoiseActive ? ' (Р)' : rnnoiseUnavailable ? ' (Р недоступен)' : ''}: {noiseSuppression ? 'вкл' : 'выкл'}
+          </button>
+          <button type="button" className={`music-mode-toggle${musicMode ? ' is-on' : ''}`} onClick={() => void toggleMusicMode()}>
+            Режим Кенку: {musicMode ? 'вкл' : 'выкл'}
           </button>
           <button type="button" className={`screen-share-button${screenShareClaimed ? ' is-on' : ''}`} onClick={() => void toggleScreenShare()}>
             {screenShareClaimed ? 'Остановить показ' : 'Демонстрация экрана'}
@@ -478,7 +838,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
             {screenSidebarParticipants.length > 0 && <LayoutDivider onPointerDown={startSidebarResize} />}
             {screenSidebarParticipants.length > 0 && (
               <div className={`participant-strip${visualParticipants.length >= 6 ? ' participant-strip--two-columns' : ''}`} aria-label="Камеры участников">
-                {screenSidebarParticipants.map((participant) => <ParticipantVideo key={participant.id} participant={participant} variant="thumbnail" onSelect={() => setSelectedParticipantId(participant.id)} onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name); setNameEditorOpen(true); } : undefined} />)}
+                {screenSidebarParticipants.map((participant) => <ParticipantVideo key={participant.id} participant={participant} variant="thumbnail" onSelect={() => setSelectedParticipantId(participant.id)} onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name ?? localParticipant.identity); setNameEditorOpen(true); } : undefined} />)}
               </div>
             )}
           </div>
@@ -489,7 +849,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
               variant="main"
               isSelected
               onSelect={() => setSelectedParticipantId(null)}
-              onEditName={selectedParticipant.participant.isLocal && !selectedParticipant.isDebug ? () => { setNameDraft(localParticipant.name); setNameEditorOpen(true); } : undefined}
+              onEditName={selectedParticipant.participant.isLocal && !selectedParticipant.isDebug ? () => { setNameDraft(localParticipant.name ?? localParticipant.identity); setNameEditorOpen(true); } : undefined}
             />
             {otherParticipants.length > 0 && <LayoutDivider onPointerDown={startSidebarResize} />}
             {otherParticipants.length > 0 && (
@@ -500,7 +860,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
                     participant={participant}
                     variant="thumbnail"
                     onSelect={() => setSelectedParticipantId(participant.id)}
-                    onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name); setNameEditorOpen(true); } : undefined}
+                    onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name ?? localParticipant.identity); setNameEditorOpen(true); } : undefined}
                   />
                 ))}
               </div>
@@ -514,7 +874,7 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
                 participant={participant}
                 variant="grid"
                 onSelect={() => setSelectedParticipantId(participant.id)}
-                onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name); setNameEditorOpen(true); } : undefined}
+                onEditName={participant.participant.isLocal && !participant.isDebug ? () => { setNameDraft(localParticipant.name ?? localParticipant.identity); setNameEditorOpen(true); } : undefined}
               />
             ))}
           </div>
@@ -523,9 +883,10 @@ function Conference({ currentRoom, identity, name, noiseSuppression, onNoiseSupp
         )}
       </section>
       {chatOpen && <LayoutDivider onPointerDown={startChatResize} />}
-      {chatOpen && <ChatPanel messages={chatMessages} draft={chatDraft} onDraftChange={setChatDraft} onSend={sendChatMessage} onPasteImage={pasteChatImage} onDelete={deleteChatMessage} onClose={() => setChatOpen(false)} />}
+      {chatOpen && <ChatPanel messages={chatMessages} draft={chatDraft} onDraftChange={setChatDraft} onSend={sendChatMessage} onPasteImage={pasteChatImage} onDelete={deleteChatMessage} onReaction={toggleChatReaction} onClose={() => setChatOpen(false)} />}
       </div>
       {nameEditorOpen && <div className="name-editor-backdrop" onClick={() => setNameEditorOpen(false)}><form className="name-editor" onSubmit={(event) => void saveName(event)} onClick={(event) => event.stopPropagation()}><h2>Изменить имя</h2><input autoFocus value={nameDraft} maxLength={32} onChange={(event) => setNameDraft(event.target.value)} /><div><button type="button" onClick={() => setNameEditorOpen(false)}>Отмена</button><button>Сохранить</button></div></form></div>}
+      {adminOpen && <div className="name-editor-backdrop" onClick={() => { setAdminOpen(false); setAdminAuthorized(false); setAdminPin(''); }}><form className="name-editor admin-panel" onSubmit={(event) => void verifyAdmin(event)} onClick={(event) => event.stopPropagation()}>{!adminAuthorized ? <><h2>PIN администратора</h2><input autoFocus type="password" inputMode="numeric" value={adminPin} onChange={(event) => setAdminPin(event.target.value)} /><div><button type="button" onClick={() => setAdminOpen(false)}>Отмена</button><button>Открыть</button></div></> : <><h2>Участники комнаты</h2><div className="admin-participants">{adminParticipants.map((participant) => <div key={participant.identity}><span>{participant.name}</span><button type="button" onClick={() => void removeAdminParticipant(participant)}>Отключить</button></div>)}</div><div><button type="button" onClick={() => void loadAdminParticipants()}>Обновить</button><button type="button" onClick={() => setAdminOpen(false)}>Закрыть</button></div></>}</form></div>}
       <RoomAudioRenderer volume={soundEnabled ? 1 : 0} />
       <div className="bottom-controls">
         <div className="media-controls">
@@ -563,8 +924,9 @@ function LayoutDivider({ onPointerDown }: { onPointerDown: (event: ReactPointerE
   return <div className="layout-divider" onPointerDown={onPointerDown} role="separator" aria-orientation="vertical" aria-label="Изменить ширину ленты участников" />;
 }
 
-function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDelete, onClose }: { messages: ChatMessage[]; draft: string; onDraftChange: (value: string) => void; onSend: (event: React.FormEvent) => Promise<void>; onPasteImage: (event: ClipboardEvent<HTMLInputElement>) => Promise<void>; onDelete: (message: ChatMessage) => Promise<void>; onClose: () => void }) {
+function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDelete, onReaction, onClose }: { messages: ChatMessage[]; draft: string; onDraftChange: (value: string) => void; onSend: (event: React.FormEvent) => Promise<void>; onPasteImage: (event: ClipboardEvent<HTMLTextAreaElement>) => Promise<void>; onDelete: (message: ChatMessage) => Promise<void>; onReaction: (message: ChatMessage, emoji: string) => Promise<void>; onClose: () => void }) {
   const messagesElement = useRef<HTMLDivElement>(null);
+  const draftElement = useRef<HTMLTextAreaElement>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [messageToDelete, setMessageToDelete] = useState<ChatMessage | null>(null);
 
@@ -579,6 +941,18 @@ function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDel
     }
   }, [messages]);
 
+  useLayoutEffect(() => {
+    const element = draftElement.current;
+    if (!element) return;
+    element.style.height = 'auto';
+    const styles = window.getComputedStyle(element);
+    const lineHeight = Number.parseFloat(styles.lineHeight);
+    const verticalPadding = Number.parseFloat(styles.paddingTop) + Number.parseFloat(styles.paddingBottom);
+    const maximumHeight = lineHeight * 5 + verticalPadding + 2;
+    element.style.height = `${Math.min(element.scrollHeight, maximumHeight)}px`;
+    element.style.overflowY = element.scrollHeight > maximumHeight ? 'auto' : 'hidden';
+  }, [draft]);
+
   return (
     <aside className="chat-panel" aria-label="Чат комнаты">
       <div className="chat-panel-header"><strong>Чат комнаты</strong><button type="button" onClick={onClose} aria-label="Закрыть чат">×</button></div>
@@ -588,12 +962,12 @@ function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDel
             <strong>{message.own ? 'Вы' : message.author}</strong>
             {message.text && <span>{message.text}</span>}
             {message.imageUrl && <button type="button" className="chat-image-button" onClick={() => setPreviewImageUrl(message.imageUrl!)}><img src={message.imageUrl} alt="Открыть картинку" /></button>}
-            <div className="chat-message-meta"><time>{new Date(message.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>{message.own && <button type="button" className="chat-delete-button" onClick={() => setMessageToDelete(message)} aria-label="Удалить сообщение" title="Удалить сообщение">×</button>}</div>
+            <div className="chat-message-footer"><MessageReactions message={message} onReaction={onReaction} /><div className="chat-message-meta"><time>{new Date(message.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>{message.own && <button type="button" className="chat-delete-button" onClick={() => setMessageToDelete(message)} aria-label="Удалить сообщение" title="Удалить сообщение">×</button>}</div></div>
           </article>
         ))}
       </div>
       <form className="chat-form" onSubmit={(event) => void onSend(event)}>
-        <input value={draft} maxLength={500} onChange={(event) => onDraftChange(event.target.value)} onPaste={(event) => void onPasteImage(event)} placeholder="Написать сообщение" aria-label="Сообщение" />
+        <textarea ref={draftElement} value={draft} rows={1} maxLength={500} onChange={(event) => onDraftChange(event.target.value)} onPaste={(event) => void onPasteImage(event)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder="Написать сообщение" aria-label="Сообщение" />
         <button type="submit" aria-label="Отправить сообщение">↑</button>
       </form>
       {previewImageUrl && <div className="image-preview-backdrop" role="presentation" onClick={() => setPreviewImageUrl(null)}>
@@ -605,6 +979,25 @@ function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDel
       {messageToDelete && <div className="name-editor-backdrop" role="presentation" onClick={() => setMessageToDelete(null)}><div className="name-editor" role="dialog" aria-modal="true" aria-labelledby="delete-message-title" onClick={(event) => event.stopPropagation()}><h2 id="delete-message-title">Удалить сообщение?</h2><p>Сообщение исчезнет у всех участников комнаты.</p><div><button type="button" onClick={() => setMessageToDelete(null)}>Отмена</button><button type="button" onClick={() => { void onDelete(messageToDelete); setMessageToDelete(null); }}>Удалить</button></div></div></div>}
     </aside>
   );
+}
+
+function MessageReactions({ message, onReaction }: { message: ChatMessage; onReaction: (message: ChatMessage, emoji: string) => Promise<void> }) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const reactionsElement = useRef<HTMLDivElement>(null);
+  const reactions = message.reactions ?? [];
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!reactionsElement.current?.contains(event.target as Node)) setPickerOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOnOutsideClick);
+    return () => document.removeEventListener('pointerdown', closeOnOutsideClick);
+  }, [pickerOpen]);
+  return <div className="message-reactions" ref={reactionsElement}>
+    {reactions.map((reaction) => <button type="button" key={reaction.emoji} className={`message-reaction${reaction.own ? ' is-own' : ''}`} onClick={() => void onReaction(message, reaction.emoji)}>{reaction.emoji}<span>{reaction.count}</span></button>)}
+    <button type="button" className="message-reaction-add" aria-label="Добавить реакцию" onClick={() => setPickerOpen((open) => !open)}>＋</button>
+    {pickerOpen && <div className="message-reaction-picker">{CHAT_REACTIONS.map((emoji) => <button type="button" key={emoji} onClick={() => { void onReaction(message, emoji); setPickerOpen(false); }}>{emoji}</button>)}</div>}
+  </div>;
 }
 
 function ChatIcon() { return <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 2.25A1.75 1.75 0 0 1 3.25.5h9.5a1.75 1.75 0 0 1 1.75 1.75v7.5a1.75 1.75 0 0 1-1.75 1.75H6.5l-3.7 3.2c-.65.56-1.65.1-1.65-.76V2.25zm2.25 3a.75.75 0 1 0 0 1.5h8.5a.75.75 0 1 0 0-1.5h-8.5zm0 3a.75.75 0 1 0 0 1.5h5.75a.75.75 0 1 0 0-1.5H3.75z" /></svg>; }
@@ -662,7 +1055,7 @@ function AudioOutputControl({ room, enabled, onToggle, onError }: { room: LiveKi
   const defaultDevice = devices.find((device) => device.deviceId === 'default');
   const defaultDeviceLabel = defaultDevice?.label || 'Default';
 
-  return <div className="audio-output-control" ref={controlElement}>
+  return <div className={`audio-output-control${enabled ? '' : ' is-muted'}`} ref={controlElement}>
     <button type="button" className="audio-output-button" onClick={onToggle} aria-label={enabled ? 'Выключить звук' : 'Включить звук'}>{enabled ? <VolumeIcon /> : <SoundMutedIcon />}<span>Звук</span></button>
     <button type="button" className="audio-output-menu-trigger" onClick={() => { if (!isOpen) void loadDevices(); setIsOpen((open) => !open); }} aria-expanded={isOpen} aria-label="Выбрать устройство вывода звука"><ChevronDownIcon /></button>
     {isOpen && <div className="audio-output-menu" role="menu" aria-label="Устройство вывода звука">
@@ -689,6 +1082,7 @@ function ParticipantVideo({
   onSelect: () => void;
   onEditName?: () => void;
 }) {
+  const room = useRoomContext();
   const { track } = participant;
   const name = participant.participant.name || participant.participant.identity;
   const label = participant.label ?? (participant.participant.isLocal ? `${name} (вы)` : name);
@@ -697,15 +1091,36 @@ function ParticipantVideo({
   const isMicrophoneEnabled = participant.participant.isMicrophoneEnabled;
   const isCameraEnabled = participant.participant.isCameraEnabled;
   const isRemote = isRemoteParticipant(participant.participant);
+  const remoteParticipant = isRemote ? participant.participant as RemoteParticipant : undefined;
   const remoteNetworkQuality = isRemote ? networkQualityFromParticipant(participant.participant) : 'unknown';
+  const volumeKey = name.trim();
   const [volumeOpen, setVolumeOpen] = useState(false);
-  const [volume, setVolume] = useState(1);
+  const [volume, setVolume] = useState(() => participantVolumeByIdentity.get(participant.participant.identity) ?? participantVolumeByName.get(volumeKey) ?? 1);
   const volumeCloseTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (!isRemote) return;
-    participant.participant.setVolume(1);
-  }, [isRemote, participant.participant]);
+    const savedVolume = participantVolumeByIdentity.get(participant.participant.identity) ?? participantVolumeByName.get(volumeKey) ?? 1;
+    const applySavedVolume = () => remoteParticipant?.setVolume(savedVolume);
+    const timers: number[] = [];
+    const applyAfterAudioAttach = () => {
+      applySavedVolume();
+      // RoomAudioRenderer creates its media element just after subscription and initially sets its own volume.
+      // Reapply after it has attached the element, otherwise a stored 0% only appears in the slider.
+      [0, 250, 1000].forEach((delay) => timers.push(window.setTimeout(applySavedVolume, delay)));
+    };
+    setVolume(savedVolume);
+    participantVolumeByIdentity.set(participant.participant.identity, savedVolume);
+    applyAfterAudioAttach();
+    const onTrackSubscribed = (_track: unknown, _publication: unknown, remoteParticipant: Participant) => {
+      if (remoteParticipant.identity === participant.participant.identity) applyAfterAudioAttach();
+    };
+    room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
+    return () => {
+      room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
+  }, [isRemote, participant.participant, remoteParticipant, room, volumeKey]);
 
   useEffect(() => () => window.clearTimeout(volumeCloseTimer.current), []);
 
@@ -717,7 +1132,9 @@ function ParticipantVideo({
   function updateVolume(value: number) {
     if (!isRemote) return;
     setVolume(value);
-    participant.participant.setVolume(value);
+    participantVolumeByIdentity.set(participant.participant.identity, value);
+    saveParticipantVolume(volumeKey, value);
+    remoteParticipant?.setVolume(value);
     scheduleVolumeClose();
   }
 
@@ -783,6 +1200,7 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   const [pending, setPending] = useState(false);
   const [participantCounts, setParticipantCounts] = useState<Record<string, number>>({});
   const [rememberedNameLoaded, setRememberedNameLoaded] = useState(false);
+  const [hasRememberedName, setHasRememberedName] = useState(false);
   const automaticJoinAttempted = useRef(false);
   const linkedRoomId = new URLSearchParams(window.location.search).get('room');
   const isDirectRoomLink = ROOMS.some((item) => item.id === linkedRoomId);
@@ -810,7 +1228,9 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
       .then((response) => response.ok ? response.json() as Promise<{ name?: unknown }> : null)
       .then((body) => {
         if (!active || typeof body?.name !== 'string' || body.name.trim().length < 2) return;
-        setName((currentName) => currentName.trim() ? currentName : body.name.trim());
+        const rememberedName = body.name.trim();
+        setName((currentName) => currentName.trim() ? currentName : rememberedName);
+        setHasRememberedName(true);
       })
       .catch(() => undefined)
       .finally(() => { if (active) setRememberedNameLoaded(true); });
@@ -842,10 +1262,10 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   }
 
   useEffect(() => {
-    if (!isDirectRoomLink || !rememberedNameLoaded || name.trim().length < 2 || pending || automaticJoinAttempted.current) return;
+    if (!isDirectRoomLink || !rememberedNameLoaded || !hasRememberedName || name.trim().length < 2 || pending || automaticJoinAttempted.current) return;
     automaticJoinAttempted.current = true;
     void connectWithName(name);
-  }, [isDirectRoomLink, rememberedNameLoaded, name, pending]);
+  }, [isDirectRoomLink, rememberedNameLoaded, hasRememberedName, name, pending]);
 
   function join(event: React.FormEvent) {
     event.preventDefault();
@@ -880,19 +1300,44 @@ function App() {
   const [details, setDetails] = useState<ActiveConnection | null>(null);
   const [rememberedName, setRememberedName] = useState('');
   const [noiseSuppression, setNoiseSuppression] = useState(true);
-  if (!details) return <JoinScreen initialName={rememberedName} initialRoom={roomFromUrl()} onConnected={(connection) => { window.history.replaceState(null, '', `?room=${connection.room.id}`); setRememberedName(connection.name); setDetails(connection); }} />;
+  const [musicMode, setMusicMode] = useState(false);
+  const [rnnoiseActive, setRnnoiseActive] = useState(false);
+  const [cameraEnabled, setCameraEnabled] = useState(() => {
+    // A previous startup timeout could persist "false" before a slow camera
+    // was actually ready. Reset only that stale value once.
+    if (window.localStorage.getItem(CAMERA_PREFERENCE_MIGRATION_KEY) !== 'done') {
+      window.localStorage.setItem(CAMERA_PREFERENCE_MIGRATION_KEY, 'done');
+      window.localStorage.setItem('call-app.camera-enabled', 'true');
+      return true;
+    }
+    return window.localStorage.getItem('call-app.camera-enabled') !== 'false';
+  });
+  const [microphoneEnabled, setMicrophoneEnabled] = useState(() => window.localStorage.getItem('call-app.microphone-enabled') !== 'false');
+
+  useEffect(() => {
+    window.localStorage.setItem('call-app.camera-enabled', String(cameraEnabled));
+  }, [cameraEnabled]);
+  useEffect(() => {
+    window.localStorage.setItem('call-app.microphone-enabled', String(microphoneEnabled));
+  }, [microphoneEnabled]);
+  if (!details) return <JoinScreen initialName={rememberedName} initialRoom={roomFromUrl()} onConnected={(connection) => { window.history.replaceState(null, '', `?room=${connection.room.id}`); setRememberedName(connection.name); setRnnoiseActive(false); setDetails(connection); }} />;
   return (
     <LiveKitRoom
       key={details.token}
       token={details.token}
       serverUrl={details.serverUrl}
       connect
-      audio={{ deviceId: 'default', echoCancellation: noiseSuppression, noiseSuppression, autoGainControl: noiseSuppression }}
-      video
+      // Do not feed RNNoise state back into LiveKitRoom audio options. Changing
+      // these options while a processor is attached recreates the microphone
+      // and causes an endless browser/RNNoise switching loop.
+      audio={microphoneEnabled ? { deviceId: 'default', echoCancellation: noiseSuppression && !musicMode, noiseSuppression: noiseSuppression && !musicMode, autoGainControl: noiseSuppression && !musicMode, channelCount: musicMode ? 2 : undefined } : false}
+      video={cameraEnabled}
       options={{
         adaptiveStream: true,
         dynacast: true,
         publishDefaults: {
+          audioPreset: musicMode ? AudioPresets.musicHighQualityStereo : AudioPresets.music,
+          forceStereo: musicMode,
           videoEncoding: { maxBitrate: 500_000, maxFramerate: 15 },
         },
       }}
@@ -901,7 +1346,7 @@ function App() {
         setDetails(null);
       }}
     >
-      <Conference currentRoom={details.room} identity={details.identity} name={details.name} noiseSuppression={noiseSuppression} onNoiseSuppressionChange={setNoiseSuppression} />
+      <Conference currentRoom={details.room} appToken={details.appToken} name={details.name} noiseSuppression={noiseSuppression} musicMode={musicMode} onNoiseSuppressionChange={setNoiseSuppression} onMusicModeChange={setMusicMode} onCameraPreferenceChange={setCameraEnabled} onMicrophonePreferenceChange={setMicrophoneEnabled} onRnnoiseActiveChange={setRnnoiseActive} />
     </LiveKitRoom>
   );
 }
