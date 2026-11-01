@@ -2,15 +2,26 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import express from 'express';
+import { createServer } from 'node:http';
+import { installLocalSignaling } from './localSignaling.js';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 
 const app = express();
+const httpServer = createServer(app);
 // The app is reachable only through Caddy, so the one proxy hop supplies the client address.
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT ?? 3000);
 const roomIds = new Set(['room-1', 'room-2', 'room-3', 'room-4', 'room-5', 'room-6']);
 const livekitUrl = process.env.LIVEKIT_URL ?? 'ws://localhost:7880';
+const livekitLocalUrl = process.env.LIVEKIT_LOCAL_URL;
+const livekitLocalHostname = livekitLocalUrl ? new URL(livekitLocalUrl).hostname : undefined;
 const livekitInternalUrl = process.env.LIVEKIT_INTERNAL_URL ?? livekitUrl.replace(/^ws/, 'http');
+if (livekitLocalHostname && process.env.LIVEKIT_LOCAL_MEDIA_IP && process.env.LIVEKIT_PUBLIC_MEDIA_IP) {
+  installLocalSignaling(app, httpServer, {
+    hostname: livekitLocalHostname, localIp: process.env.LIVEKIT_LOCAL_MEDIA_IP,
+    publicIp: process.env.LIVEKIT_PUBLIC_MEDIA_IP, upstream: livekitInternalUrl,
+  });
+}
 const apiKey = process.env.LIVEKIT_API_KEY ?? 'devkey';
 const apiSecret = process.env.LIVEKIT_API_SECRET ?? 'development-livekit-secret-change-me-2026';
 if (process.env.NODE_ENV === 'production') {
@@ -23,12 +34,14 @@ if (process.env.NODE_ENV === 'production') {
 }
 const roomService = new RoomServiceClient(livekitInternalUrl, apiKey, apiSecret);
 const screenShareLocks = new Map<string, { identity: string; expiresAt: number }>();
-const musicModeLocks = new Map<string, { identity: string; expiresAt: number }>();
+const musicModeLocks = new Map<string, { identity: string; ownerName: string; expiresAt: number }>();
 const chatDataPath = process.env.CHAT_DATA_PATH ?? path.join(process.cwd(), 'data', 'chat.json');
 const chatImagesDirectory = path.join(path.dirname(chatDataPath), 'images');
 const knownNamesPath = path.join(path.dirname(chatDataPath), 'known-names.json');
 const chatRetentionMs = 24 * 60 * 60 * 1000;
-const knownNameRetentionMs = 30 * 24 * 60 * 60 * 1000;
+const knownNameRetentionMs = 365 * 24 * 60 * 60 * 1000;
+const profileCookieName = 'call_app_profile';
+const profileCookieMaxAgeMs = 365 * 24 * 60 * 60 * 1000;
 const adminPin = process.env.ADMIN_PIN ?? '';
 const adminAttempts = new Map<string, { failures: number; blockedUntil: number }>();
 const requestLimits = new Map<string, { count: number; resetAt: number }>();
@@ -38,7 +51,9 @@ const featureLockLeaseMs = 2 * 60 * 1000;
 const maxMessagesPerRoom = 500;
 const maxChatImageBytes = 500 * 1024 * 1024;
 const maxRoomImageBytes = 100 * 1024 * 1024;
-type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string; imageBytes?: number; reactions?: Record<string, string[]> };
+type StoredReaction = { identity: string; author: string; reactedAt: number };
+type StoredReactionEntry = string | StoredReaction;
+type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string; imageBytes?: number; reactions?: Record<string, StoredReactionEntry[]> };
 type KnownName = { name: string; lastSeenAt: number };
 type AppSession = { identity: string; roomId: string; expiresAt: number };
 let chatMessages: StoredChatMessage[] = [];
@@ -127,7 +142,10 @@ const telemetryEvents = new Set([
   'media-devices-error',
   'active-device-changed',
   'connection-quality',
-  'rnnoise-error',
+  'deepfilter-error',
+  'deepfilter-status',
+  'music-mode-settings',
+  'camera-buffer-repack',
 ]);
 
 app.post('/api/telemetry', (request, response) => {
@@ -225,6 +243,40 @@ function getNetworkKey(request: express.Request) {
   return crypto.createHash('sha256').update(request.ip ?? '').digest('hex');
 }
 
+function readCookie(request: express.Request, name: string) {
+  const cookieHeader = request.get('cookie') ?? '';
+  for (const part of cookieHeader.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    try {
+      return decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function profileKeys(profileId: string) {
+  const publicId = crypto.createHash('sha256').update(profileId).digest('base64url').slice(0, 32);
+  return { publicId, storageKey: `profile:${publicId}` };
+}
+
+function getOrCreateProfile(request: express.Request, response: express.Response) {
+  let profileId = readCookie(request, profileCookieName);
+  if (!profileId || !/^[A-Za-z0-9_-]{32,64}$/.test(profileId)) {
+    profileId = crypto.randomBytes(24).toString('base64url');
+    response.cookie(profileCookieName, profileId, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      path: '/',
+      maxAge: profileCookieMaxAgeMs,
+    });
+  }
+  return profileKeys(profileId);
+}
+
 function purgeKnownNames() {
   const cutoff = Date.now() - knownNameRetentionMs;
   const nextNames = Object.fromEntries(Object.entries(knownNames).filter(([, record]) => record.lastSeenAt >= cutoff));
@@ -266,11 +318,13 @@ function saveKnownNames() {
   return knownNamesSaveQueue;
 }
 
-async function rememberName(request: express.Request, name: string) {
+async function rememberName(request: express.Request, response: express.Response, name: string) {
   await knownNamesReady;
   if (purgeKnownNames()) await saveKnownNames();
-  knownNames[getNetworkKey(request)] = { name, lastSeenAt: Date.now() };
+  const profile = getOrCreateProfile(request, response);
+  knownNames[profile.storageKey] = { name, lastSeenAt: Date.now() };
   await saveKnownNames();
+  return profile;
 }
 
 function purgeExpiredChatMessages() {
@@ -390,7 +444,19 @@ app.post('/api/admin/remove-participant', async (request, response) => {
 app.get('/api/remembered-name', async (request, response) => {
   await knownNamesReady;
   if (purgeKnownNames()) await saveKnownNames();
-  response.json({ name: knownNames[getNetworkKey(request)]?.name ?? '' });
+  const profile = getOrCreateProfile(request, response);
+  let remembered = knownNames[profile.storageKey];
+  if (!remembered) {
+    // One-time migration from the old IP-bound records. The legacy entry is
+    // retained until its normal expiry so another browser on that IP can also
+    // claim its own profile without losing the familiar pre-filled name.
+    remembered = knownNames[getNetworkKey(request)];
+    if (remembered) {
+      knownNames[profile.storageKey] = { ...remembered, lastSeenAt: Date.now() };
+      await saveKnownNames();
+    }
+  }
+  response.json({ name: remembered?.name ?? '' });
 });
 
 app.post('/api/remembered-name', async (request, response) => {
@@ -401,7 +467,7 @@ app.post('/api/remembered-name', async (request, response) => {
     response.status(400).json({ error: 'Имя должно содержать от 2 до 32 символов.' });
     return;
   }
-  await rememberName(request, name);
+  await rememberName(request, response, name);
   response.status(204).end();
 });
 
@@ -455,8 +521,22 @@ app.post('/api/music-mode/claim', async (request, response) => {
       return;
     }
   }
-  musicModeLocks.set(roomId, { identity, expiresAt: Date.now() + featureLockLeaseMs });
+  const ownerName = await getParticipantDisplayName(roomId, identity) ?? 'Другой участник';
+  musicModeLocks.set(roomId, { identity, ownerName, expiresAt: Date.now() + featureLockLeaseMs });
   response.json({ ok: true });
+});
+
+app.get('/api/music-mode/status', async (request, response) => {
+  const roomId = typeof request.query.roomId === 'string' ? request.query.roomId : '';
+  const session = requireAppSession(request, response, roomId);
+  if (!session || !allowRequest(request, response, 'music-mode-status', 60, 60 * 1000)) return;
+  const lock = musicModeLocks.get(roomId);
+  if (!lock || lock.expiresAt <= Date.now() || !await participantIsPresent(roomId, lock.identity)) {
+    if (lock) musicModeLocks.delete(roomId);
+    response.json({ active: false, own: false });
+    return;
+  }
+  response.json({ active: true, own: lock.identity === session.identity, ownerName: lock.ownerName });
 });
 
 app.post('/api/music-mode/release', (request, response) => {
@@ -585,30 +665,46 @@ app.post('/api/chat/:messageId/reactions', async (request, response) => {
     response.status(400).json({ error: 'Некорректная реакция.' });
     return;
   }
-  if (!await participantIsPresent(session.roomId, identity)) {
+  const reactionAuthor = await getParticipantDisplayName(session.roomId, identity);
+  if (!reactionAuthor) {
     response.status(409).json({ error: 'Участник уже не подключён к комнате.' });
     return;
   }
   message.reactions ??= {};
-  const identities = message.reactions[emoji] ?? [];
-  const position = identities.indexOf(identity);
-  if (position >= 0) identities.splice(position, 1);
-  else if (identities.length < 50) identities.push(identity);
+  const entries = (message.reactions[emoji] ?? []).map((entry) => normalizeStoredReaction(entry, message.sentAt));
+  const position = entries.findIndex((entry) => entry.identity === identity);
+  if (position >= 0) entries.splice(position, 1);
+  else if (entries.length < 50) entries.push({ identity, author: reactionAuthor, reactedAt: Date.now() });
   else {
     response.status(429).json({ error: 'Для этой реакции достигнут лимит.' });
     return;
   }
-  if (identities.length) message.reactions[emoji] = identities;
+  if (entries.length) message.reactions[emoji] = entries;
   else delete message.reactions[emoji];
   await saveChatMessages();
   response.json(toChatResponse(message, identity));
 });
 
-function isValidReactions(reactions: unknown): reactions is Record<string, string[]> {
+function isValidReactions(reactions: unknown): reactions is Record<string, StoredReactionEntry[]> {
   return Boolean(reactions && typeof reactions === 'object' && !Array.isArray(reactions)
-    && Object.entries(reactions).every(([emoji, identities]) => allowedChatReactions.has(emoji)
-      && Array.isArray(identities) && identities.length <= 50
-      && identities.every((identity) => typeof identity === 'string' && identity.length > 0 && identity.length <= 100)));
+    && Object.entries(reactions).every(([emoji, entries]) => allowedChatReactions.has(emoji)
+      && Array.isArray(entries) && entries.length <= 50
+      && entries.every((entry) => typeof entry === 'string'
+        ? entry.length > 0 && entry.length <= 100
+        : Boolean(entry && typeof entry === 'object'
+          && typeof entry.identity === 'string' && entry.identity.length > 0 && entry.identity.length <= 100
+          && typeof entry.author === 'string' && entry.author.length >= 2 && entry.author.length <= 32
+          && typeof entry.reactedAt === 'number' && Number.isFinite(entry.reactedAt)))));
+}
+
+function normalizeStoredReaction(entry: StoredReactionEntry, fallbackAt: number): StoredReaction {
+  if (typeof entry !== 'string') return entry;
+  const legacyAuthor = entry.includes(':') ? entry.slice(entry.indexOf(':') + 1).trim() : '';
+  return {
+    identity: entry,
+    author: legacyAuthor.length >= 2 && legacyAuthor.length <= 32 ? legacyAuthor : 'Участник',
+    reactedAt: fallbackAt,
+  };
 }
 
 function hasExpectedImageSignature(mimeType: string, image: Buffer) {
@@ -623,7 +719,16 @@ function hasExpectedImageSignature(mimeType: string, image: Buffer) {
 }
 
 function toChatResponse(message: StoredChatMessage, identity?: string) {
-  const reactions = Object.entries(message.reactions ?? {}).map(([emoji, identities]) => ({ emoji, count: identities.length, own: Boolean(identity && identities.includes(identity)) }));
+  const reactions = Object.entries(message.reactions ?? {}).map(([emoji, storedEntries]) => {
+    const entries = storedEntries.map((entry) => normalizeStoredReaction(entry, message.sentAt)).sort((first, second) => first.reactedAt - second.reactedAt);
+    return {
+      emoji,
+      count: entries.length,
+      own: Boolean(identity && entries.some((entry) => entry.identity === identity)),
+      recent: entries.slice(-10).map(({ author, reactedAt }) => ({ author, reactedAt })),
+      truncated: entries.length > 10,
+    };
+  });
   return { id: message.id, author: message.author, text: message.text, sentAt: message.sentAt, imageUrl: message.imageFileName ? `/api/chat-images/${message.imageFileName}` : undefined, own: Boolean(identity && message.identity === identity), reactions };
 }
 
@@ -641,13 +746,14 @@ app.post('/api/connection-details', async (request, response) => {
     return;
   }
 
-  await rememberName(request, name);
+  const profile = await rememberName(request, response, name);
 
   const identity = `${crypto.randomUUID()}:${name}`;
   const token = new AccessToken(apiKey, apiSecret, {
     identity,
     name,
     ttl: '12h',
+    attributes: { 'call.profile': profile.publicId },
   });
 
   token.addGrant({
@@ -660,11 +766,15 @@ app.post('/api/connection-details', async (request, response) => {
   });
 
   const appToken = createAppSessionToken({ identity, roomId: roomName, expiresAt: Date.now() + appSessionTtlMs });
-  response.json({ token: await token.toJwt(), appToken, serverUrl: livekitUrl, identity });
+  // Explicit allowlisted local hostname; never construct a signaling URL from arbitrary Host input.
+  const serverUrl = livekitLocalUrl && request.hostname === livekitLocalHostname
+    ? livekitLocalUrl : livekitUrl;
+  response.json({ token: await token.toJwt(), appToken, serverUrl, identity });
 });
 
 const staticDirectory = path.join(process.cwd(), 'dist');
 app.use('/api/chat-images', express.static(chatImagesDirectory, { fallthrough: false, maxAge: '1d' }));
+app.use('/deepfilternet', express.static(path.join(staticDirectory, 'deepfilternet'), { fallthrough: false, immutable: true, maxAge: '30d' }));
 app.use(express.static(staticDirectory));
 app.get('/*splat', (_request, response) => response.sendFile(path.join(staticDirectory, 'index.html')));
 app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
@@ -677,6 +787,6 @@ app.use((error: unknown, _request: express.Request, response: express.Response, 
   response.status(status).json({ error: status === 400 ? 'Некорректный запрос.' : 'Внутренняя ошибка сервера.' });
 });
 
-app.listen(port, '0.0.0.0', () => {
+httpServer.listen(port, '0.0.0.0', () => {
   console.log(`Call app is listening on http://localhost:${port}`);
 });

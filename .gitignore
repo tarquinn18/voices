@@ -2,7 +2,10 @@ node_modules/
 .pnpm-store/
 dist/
 dist-server/
+.test-dist/
 .env
+.env.home
 .caddy-data/
 .caddy-config/
 .keys/
+artifacts/

@@ -1,0 +1,4 @@
+services:
+  caddy:
+    entrypoint: caddy
+    command: run --config /etc/caddy/Caddyfile.acme --adapter caddyfile

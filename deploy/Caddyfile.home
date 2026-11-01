@@ -1,0 +1,36 @@
+{
+  default_sni {$PUBLIC_IP}
+}
+
+https://gus.call {
+  tls internal
+  @signaling path /rtc /rtc/*
+  handle @signaling {
+    reverse_proxy app:3000
+  }
+  handle {
+    reverse_proxy app:3000
+  }
+}
+
+http://{$PUBLIC_IP} {
+  handle /.well-known/acme-challenge/* {
+    root * /var/www/certbot
+    file_server
+  }
+  handle {
+    redir https://{host}{uri} permanent
+  }
+}
+
+https://{$PUBLIC_IP} {
+  tls /etc/letsencrypt/live/{$PUBLIC_IP}/fullchain.pem /etc/letsencrypt/live/{$PUBLIC_IP}/privkey.pem
+  # Only client signaling is public; administrative APIs stay internal.
+  @signaling path /rtc /rtc/*
+  handle @signaling {
+    reverse_proxy livekit:7880
+  }
+  handle {
+    reverse_proxy app:3000
+  }
+}

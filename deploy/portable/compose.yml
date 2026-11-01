@@ -1,0 +1,86 @@
+name: voices-friend
+services:
+  app:
+    image: voices-app:portable
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LIVEKIT_URL: wss://${PUBLIC_IP}
+      LIVEKIT_INTERNAL_URL: http://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      ADMIN_PIN: ${ADMIN_PIN}
+      CHAT_DATA_PATH: /app/data/chat.json
+    volumes:
+      - chat-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: &logs
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+  livekit:
+    image: livekit/livekit-server:v1.9
+    restart: unless-stopped
+    command: --node-ip ${PUBLIC_IP}
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: info
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: true
+        room:
+          max_participants: 9
+        keys:
+          ${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}
+    ports:
+      - '7881:7881'
+      - '7882:7882/udp'
+    logging: *logs
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command: /home-caddy.sh
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.acme:/etc/caddy/Caddyfile.acme:ro
+      - ./home-caddy.sh:/home-caddy.sh:ro
+      - certificates:/etc/letsencrypt:ro
+      - webroot:/var/www/certbot:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [app, livekit]
+    logging: *logs
+  certbot:
+    image: certbot/certbot:v5.4.0
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command: /home-renew.sh
+    volumes:
+      - ./home-renew.sh:/home-renew.sh:ro
+      - certificates:/etc/letsencrypt
+      - webroot:/var/www/certbot
+    logging: *logs
+volumes:
+  chat-data:
+  certificates:
+  webroot:
+  caddy-data:
+  caddy-config:

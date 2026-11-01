@@ -1,0 +1,19 @@
+http://{$PUBLIC_IP} {
+  handle /.well-known/acme-challenge/* {
+    root * /var/www/certbot
+    file_server
+  }
+  handle {
+    redir https://{host}{uri} permanent
+  }
+}
+https://{$PUBLIC_IP} {
+  tls /etc/letsencrypt/live/{$PUBLIC_IP}/fullchain.pem /etc/letsencrypt/live/{$PUBLIC_IP}/privkey.pem
+  @signaling path /rtc /rtc/*
+  handle @signaling {
+    reverse_proxy livekit:7880
+  }
+  handle {
+    reverse_proxy app:3000
+  }
+}

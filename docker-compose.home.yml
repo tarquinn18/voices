@@ -1,0 +1,55 @@
+services:
+  app:
+    extends:
+      file: docker-compose.production.yml
+      service: app
+    environment:
+      LIVEKIT_URL: wss://${PUBLIC_IP}
+      LIVEKIT_LOCAL_URL: wss://gus.call
+      LIVEKIT_LOCAL_MEDIA_IP: 192.168.1.10
+      LIVEKIT_PUBLIC_MEDIA_IP: ${PUBLIC_IP}
+  livekit:
+    extends:
+      file: docker-compose.production.yml
+      service: livekit
+    # ICE/TCP fallback for VPNs that block UDP, restored on 13 October.
+    ports: !override
+      - "7881:7881"
+      - "7882:7882/udp"
+  caddy:
+    extends:
+      file: docker-compose.production.yml
+      service: caddy
+    entrypoint: /bin/sh
+    command: /home-caddy.sh
+    ports: !override
+      - "80:80"
+      - "443:443"
+    volumes: !override
+      - ./deploy/Caddyfile.home:/etc/caddy/Caddyfile:ro
+      - ./deploy/Caddyfile.acme:/etc/caddy/Caddyfile.acme:ro
+      - ./deploy/home-caddy.sh:/home-caddy.sh:ro
+      - home-certificates:/etc/letsencrypt:ro
+      - home-webroot:/var/www/certbot:ro
+      - caddy-data:/data
+      - caddy-config:/config
+  certbot:
+    image: certbot/certbot:v5.4.0
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command: /home-renew.sh
+    volumes:
+      - ./deploy/home-renew.sh:/home-renew.sh:ro
+      - home-certificates:/etc/letsencrypt
+      - home-webroot:/var/www/certbot
+    logging:
+      driver: local
+      options:
+        max-size: '2m'
+        max-file: '2'
+volumes:
+  chat-data:
+  caddy-data:
+  caddy-config:
+  home-certificates:
+  home-webroot:
