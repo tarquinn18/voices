@@ -5,7 +5,7 @@ function isValidParticipantVolumeKey(key: string) {
 }
 
 function isValidParticipantVolume(volume: unknown): volume is number {
-  return typeof volume === 'number' && Number.isFinite(volume) && volume >= 0 && volume <= 1;
+  return typeof volume === 'number' && Number.isFinite(volume) && volume >= 0 && volume <= 2;
 }
 
 export function normalizeParticipantVolumes(value: unknown): Record<string, number> {

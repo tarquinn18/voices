@@ -4,7 +4,6 @@ import { createRoot } from 'react-dom/client';
 import {
   ControlBar,
   LiveKitRoom,
-  RoomAudioRenderer,
   VideoTrack,
   useParticipants,
   useLocalParticipant,
@@ -12,17 +11,18 @@ import {
   useTracks,
 } from '@livekit/components-react';
 import { AudioPresets, ConnectionState, isRemoteParticipant, LocalAudioTrack, RoomEvent, Track } from 'livekit-client';
-import type { AudioCaptureOptions, Participant, RemoteParticipant, Room as LiveKitClientRoom } from 'livekit-client';
-import type { DeepFilterNoiseFilterProcessor } from 'deepfilternet3-noise-filter';
+import type { AudioCaptureOptions, Participant, Room as LiveKitClientRoom } from 'livekit-client';
 import '@livekit/components-styles';
 import './styles.css';
 import { normalizeParticipantVolumes, updateParticipantVolume } from './participantVolumeSettings';
+import { getPlaybackContext, ParticipantAudioRenderer } from './ParticipantAudioRenderer';
+import { applyBrowserNoise } from './browserNoise';
 
 type RoomInfo = { id: string; name: string };
 type ConnectionDetails = { token: string; appToken: string; serverUrl: string; identity: string };
 type ActiveConnection = ConnectionDetails & { room: RoomInfo; name: string };
 type ChatReaction = { emoji: string; count: number; own: boolean; recent?: Array<{ author: string; reactedAt: number }>; truncated?: boolean };
-type ChatMessage = { id: string; author: string; text: string; sentAt: number; imageUrl?: string; own?: boolean; reactions?: ChatReaction[] };
+type ChatMessage = { id: string; author: string; text: string; sentAt: number; imageUrl?: string; attachment?: { name: string; bytes: number; url: string }; own?: boolean; reactions?: ChatReaction[] };
 type AdminParticipant = { identity: string; name: string };
 type NetworkQuality = 'unknown' | 'excellent' | 'good' | 'poor' | 'reconnecting';
 type MusicModeStatus = { active: boolean; own: boolean; ownerName?: string };
@@ -35,6 +35,10 @@ type VisualParticipant = {
   isDebug?: boolean;
 };
 
+declare global {
+  interface Window { voicesDesktop?: { onToggleMicrophone(callback: () => void): () => void } }
+}
+
 const ROOM_PARTICIPANT_LIMIT = 9;
 const DEBUG_NAMES = ['Вера', 'Денис', 'Елена', 'Марк', 'Ника', 'Олег', 'Саша', 'Юлия'];
 const DEBUG_USER_NAME = 'Андрей Сергеевич';
@@ -44,9 +48,6 @@ const SUGGESTED_NAMES = ['Алексей', 'Вера', 'Денис', 'Елена
 const CHAT_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '😡', '🎲', '🔥', '👏', '💯', '🤔', '👀', '🙏', '✅', '❌', '⚔️', '✨', '💀', '🤡', '🍿', '🐱', '🎉'];
 const IS_FIREFOX = /Firefox\//i.test(window.navigator.userAgent);
 const IS_WINDOWS_CHROMIUM = /Windows/i.test(window.navigator.userAgent) && /(Chrome|Chromium|Edg)\//i.test(window.navigator.userAgent);
-const EXPERIMENTAL_DEEP_FILTER_ROOM_ID = 'room-5';
-const DEEP_FILTER_ASSET_ROOT = `${window.location.origin}/deepfilternet`;
-const DEEP_FILTER_SUPPRESSION_DB = 30;
 const ROOMS: RoomInfo[] = [
   { id: 'room-1', name: 'Магическое место' },
   { id: 'room-2', name: 'Гостиница «У Рина с Ралом»' },
@@ -60,6 +61,7 @@ type BrowserProfileSettings = {
   cameraEnabled: boolean;
   microphoneEnabled: boolean;
   noiseSuppression: boolean;
+  browserNoiseVersion: number;
   soundEnabled: boolean;
   microphoneDeviceId: string;
   cameraDeviceId: string;
@@ -118,7 +120,8 @@ function getBrowserProfileSettings(): BrowserProfileSettings {
   browserProfileSettingsCache = {
     cameraEnabled: booleanSetting(stored.cameraEnabled, 'call-app.camera-enabled', true),
     microphoneEnabled: booleanSetting(stored.microphoneEnabled, 'call-app.microphone-enabled', true),
-    noiseSuppression: typeof stored.noiseSuppression === 'boolean' ? stored.noiseSuppression : true,
+    noiseSuppression: stored.browserNoiseVersion === 1 && typeof stored.noiseSuppression === 'boolean' ? stored.noiseSuppression : true,
+    browserNoiseVersion: 1,
     soundEnabled: typeof stored.soundEnabled === 'boolean' ? stored.soundEnabled : true,
     microphoneDeviceId: validDeviceId(stored.microphoneDeviceId ?? window.localStorage.getItem(MICROPHONE_DEVICE_KEY)),
     cameraDeviceId: validDeviceId(stored.cameraDeviceId),
@@ -149,11 +152,31 @@ function loadSavedParticipantVolumes() {
 const participantVolumeByIdentity = new Map<string, number>();
 const participantVolumeByName = new Map<string, number>(loadSavedParticipantVolumes());
 
+let volumeRevision = 0;
+const volumeListeners = new Set<() => void>();
+const subscribeToVolumes = (listener: () => void) => {
+  volumeListeners.add(listener);
+  return () => { volumeListeners.delete(listener); };
+};
+const getVolumeRevision = () => volumeRevision;
+function notifyVolumesChanged() {
+  volumeRevision += 1;
+  volumeListeners.forEach((listener) => listener());
+}
+function resolveParticipantVolume(participant: Participant) {
+  const name = (participant.name || participant.identity).trim();
+  const profile = participant.attributes['call.profile'];
+  return participantVolumeByIdentity.get(participant.identity)
+    ?? participantVolumeByName.get(profile ? `profile:${profile}` : name)
+    ?? participantVolumeByName.get(name) ?? 1;
+}
+
 function saveParticipantVolume(key: string, volume: number) {
   const volumes = updateParticipantVolume(Object.fromEntries(participantVolumeByName), key, volume);
   if (volumes[key] !== volume) return;
   participantVolumeByName.set(key, volume);
   updateBrowserProfileSettings({ participantVolumes: volumes });
+  notifyVolumesChanged();
 }
 function roomFromUrl() {
   const roomId = new URLSearchParams(window.location.search).get('room');
@@ -175,6 +198,8 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
   const [unreadCount, setUnreadCount] = useState(0);
   const [chatDraft, setChatDraft] = useState('');
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
+  const activeDownloads = useRef(new Set<string>());
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('unknown');
   const [soundEnabled, setSoundEnabled] = useState(() => getBrowserProfileSettings().soundEnabled);
   const [, setNetworkRevision] = useState(0);
@@ -186,22 +211,15 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
   const [adminPin, setAdminPin] = useState('');
   const [adminAuthorized, setAdminAuthorized] = useState(false);
   const [adminParticipants, setAdminParticipants] = useState<AdminParticipant[]>([]);
-  const [deepFilterReady, setDeepFilterReady] = useState(false);
-  const [deepFilterActive, setDeepFilterActive] = useState(false);
-  const [deepFilterUnavailable, setDeepFilterUnavailable] = useState(false);
   const [musicModeStatus, setMusicModeStatus] = useState<MusicModeStatus>({ active: false, own: false });
   const [musicModeSwitching, setMusicModeSwitching] = useState(false);
+  const [noiseStatus, setNoiseStatus] = useState('Настройка применится после включения микрофона');
+  const noiseQueue = useRef(Promise.resolve());
   const adminClickCountRef = useRef(0);
   const adminClickResetRef = useRef<number | undefined>(undefined);
   const screenShareClaimedRef = useRef(false);
   const musicModeClaimedRef = useRef(false);
   const noiseSuppressionBeforeMusicRef = useRef(noiseSuppression);
-  const deepFilterReadyRef = useRef(false);
-  const deepFilterUnavailableRef = useRef(false);
-  const deepFilterSwitchingRef = useRef(false);
-  const deepFilterPreparePromiseRef = useRef<Promise<boolean> | null>(null);
-  const deepFilterStartPromiseRef = useRef<Promise<void> | null>(null);
-  const deepFilterProcessorRef = useRef<DeepFilterNoiseFilterProcessor | null>(null);
   const internalMicrophoneRestartRef = useRef(false);
   const initialMicrophoneDeviceSyncedRef = useRef(false);
   const preferredMicrophoneDeviceRef = useRef(getBrowserProfileSettings().microphoneDeviceId);
@@ -212,6 +230,11 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
   const authorizedHeaders = useMemo(() => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${appToken}` }), [appToken]);
   const publishDefaults = room.options.publishDefaults ?? (room.options.publishDefaults = {});
   const mutableRoomOptions = room.options as typeof room.options & { stopMicTrackOnMute?: boolean };
+
+  useEffect(() => window.voicesDesktop?.onToggleMicrophone(() => {
+    void localParticipant.setMicrophoneEnabled(!localParticipant.isMicrophoneEnabled)
+      .catch(() => setDeviceError('Не удалось переключить микрофон.'));
+  }), [localParticipant]);
 
   const refreshMusicModeStatus = useCallback(async () => {
     try {
@@ -655,131 +678,6 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [localParticipant]);
 
-  const deepFilterAvailableForRoom = currentRoom.id === EXPERIMENTAL_DEEP_FILTER_ROOM_ID;
-
-  function reportDeepFilterStatus(detail: string) {
-    void fetch('/api/telemetry', {
-      method: 'POST', headers: authorizedHeaders,
-      body: JSON.stringify({ roomId: currentRoom.id, event: 'deepfilter-status', detail }),
-      keepalive: true,
-    }).catch(() => undefined);
-  }
-
-  function markDeepFilterUnavailable(error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error);
-    deepFilterReadyRef.current = false;
-    deepFilterUnavailableRef.current = true;
-    setDeepFilterReady(false);
-    setDeepFilterUnavailable(true);
-    setDeepFilterActive(false);
-    console.warn('DeepFilterNet is unavailable; using browser noise suppression instead.', error);
-    void fetch('/api/telemetry', {
-      method: 'POST', headers: authorizedHeaders,
-      body: JSON.stringify({ roomId: currentRoom.id, event: 'deepfilter-error', detail }),
-      keepalive: true,
-    }).catch(() => undefined);
-  }
-
-  async function ensureDeepFilterReady() {
-    if (deepFilterReadyRef.current && deepFilterProcessorRef.current) return true;
-    if (deepFilterUnavailableRef.current) return false;
-    if (deepFilterPreparePromiseRef.current) return deepFilterPreparePromiseRef.current;
-    const operation = (async () => {
-      try {
-        const { DeepFilterNoiseFilterProcessor: Processor } = await import('deepfilternet3-noise-filter');
-        if (!Processor.isSupported()) throw new Error('браузер не поддерживает AudioWorklet или WebAssembly');
-        const processor = new Processor({
-          sampleRate: 48_000,
-          noiseReductionLevel: DEEP_FILTER_SUPPRESSION_DB,
-          enabled: true,
-          assetConfig: { cdnUrl: DEEP_FILTER_ASSET_ROOT },
-        });
-        // Download and compile the 24 MB model in the background. setProcessor()
-        // will then only build the audio graph instead of stalling first speech.
-        await processor.processor.initialize();
-        deepFilterProcessorRef.current = processor;
-        deepFilterReadyRef.current = true;
-        setDeepFilterReady(true);
-        setDeepFilterUnavailable(false);
-        reportDeepFilterStatus('prepared');
-        return true;
-      } catch (error) {
-        markDeepFilterUnavailable(error);
-        return false;
-      }
-    })();
-    const trackedOperation = operation.finally(() => {
-      if (deepFilterPreparePromiseRef.current === trackedOperation) deepFilterPreparePromiseRef.current = null;
-    });
-    deepFilterPreparePromiseRef.current = trackedOperation;
-    return trackedOperation;
-  }
-
-  useEffect(() => {
-    if (!deepFilterAvailableForRoom) return;
-    let cancelled = false;
-    void ensureDeepFilterReady().then((ready) => {
-      if (!cancelled && ready) reportDeepFilterStatus('prepared-background');
-    });
-    return () => {
-      cancelled = true;
-      deepFilterReadyRef.current = false;
-    };
-  }, [deepFilterAvailableForRoom, authorizedHeaders, currentRoom.id]);
-
-  async function stopDeepFilter() {
-    await deepFilterStartPromiseRef.current?.catch(() => undefined);
-    const publication = localParticipant.getTrackPublication(Track.Source.Microphone);
-    const processor = publication?.track instanceof LocalAudioTrack ? publication.track.getProcessor() : undefined;
-    if (processor && processor === deepFilterProcessorRef.current) await deepFilterProcessorRef.current.setEnabled(false);
-    setDeepFilterActive(false);
-  }
-
-  function startDeepFilter(): Promise<void> {
-    // The caller supplies the desired state. Do not read the React prop here:
-    // immediately after clicking "вкл" it still contains the previous `false`
-    // value until React commits the state update.
-    if (!deepFilterAvailableForRoom || !deepFilterReadyRef.current || musicMode || musicModeClaimedRef.current || !localParticipant.isMicrophoneEnabled) return Promise.resolve();
-    if (deepFilterStartPromiseRef.current) return deepFilterStartPromiseRef.current;
-    const publication = localParticipant.getTrackPublication(Track.Source.Microphone);
-    if (!(publication?.track instanceof LocalAudioTrack)) return Promise.resolve();
-    const microphoneTrack = publication.track;
-    const operation = (async () => {
-      try {
-        const ready = await ensureDeepFilterReady();
-        const processor = deepFilterProcessorRef.current;
-        if (!ready || !processor) throw new Error('модель не загрузилась');
-        // DeepFilterNet replaces only browser noise suppression. Echo
-        // cancellation and automatic gain remain useful for quiet voices.
-        await microphoneTrack.mediaStreamTrack.applyConstraints({
-          noiseSuppression: false,
-          autoGainControl: true,
-          echoCancellation: true,
-        });
-        if (microphoneTrack.getProcessor() === processor) {
-          await processor.setEnabled(true);
-        } else {
-          await microphoneTrack.setProcessor(processor);
-        }
-        setDeepFilterActive(true);
-        reportDeepFilterStatus('active');
-      } catch (error) {
-        await microphoneTrack.mediaStreamTrack.applyConstraints({
-          noiseSuppression: true,
-          autoGainControl: true,
-          echoCancellation: true,
-        }).catch(() => undefined);
-        markDeepFilterUnavailable(error);
-        throw error;
-      }
-    })();
-    const trackedOperation = operation.finally(() => {
-      if (deepFilterStartPromiseRef.current === trackedOperation) deepFilterStartPromiseRef.current = null;
-    });
-    deepFilterStartPromiseRef.current = trackedOperation;
-    return trackedOperation;
-  }
-
   async function restartMicrophone(captureOptions: AudioCaptureOptions) {
     if (!localParticipant.isMicrophoneEnabled) return;
     const selectedDeviceId = room.getActiveDevice('audioinput') ?? 'default';
@@ -824,56 +722,22 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
   }
 
   async function configureNoiseProcessing(enabled: boolean) {
-    const customDeepFilterRequested = enabled && deepFilterAvailableForRoom && !musicMode && !musicModeClaimedRef.current;
-    if (customDeepFilterRequested && !deepFilterReadyRef.current) await ensureDeepFilterReady();
-    const useDeepFilter = customDeepFilterRequested && deepFilterReadyRef.current;
-    // Attaching a processor directly keeps the already-published microphone
-    // alive. Recreating it here caused LiveKit to re-fire its publication
-    // event and made the processor state oscillate in the UI.
-    if (useDeepFilter) {
-      await startDeepFilter();
-      return;
-    }
-    await stopDeepFilter();
-    if (!localParticipant.isMicrophoneEnabled) return;
-    const publication = localParticipant.getTrackPublication(Track.Source.Microphone);
-    if (!(publication?.track instanceof LocalAudioTrack)) return;
-    const captureOptions = {
-      noiseSuppression: enabled,
-      echoCancellation: enabled,
-      autoGainControl: enabled,
-    };
-    try {
-      // Most desktop browsers can change their built-in processing on the
-      // existing source. This preserves the published track and avoids the
-      // one-to-two-second silence caused by closing and reopening the device.
-      await publication.track.mediaStreamTrack.applyConstraints(captureOptions);
-    } catch {
-      // A few devices reject live constraint changes. Keep the compatible
-      // restart path for them instead of leaving the requested mode unapplied.
-      await restartMicrophone(captureOptions);
-    }
+    const operation = noiseQueue.current.catch(() => undefined).then(async () => {
+      if (!localParticipant.isMicrophoneEnabled) return;
+      const track = localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
+      if (!(track instanceof LocalAudioTrack)) return;
+      const supported = navigator.mediaDevices.getSupportedConstraints();
+      const result = await applyBrowserNoise(track, enabled, supported, preferredMicrophoneDeviceRef.current);
+      const { settings } = result;
+      setNoiseStatus(result.confirmed ? `Браузер подтвердил: шумодав ${enabled ? 'включён' : 'выключен'}` : 'Браузер не подтвердил применение шумоподавления');
+      void fetch('/api/telemetry', { method: 'POST', headers: authorizedHeaders,
+        body: JSON.stringify({ roomId: currentRoom.id, event: 'browser-noise-settings',
+          detail: `want=${enabled},ok=${result.confirmed},ns=${String(settings.noiseSuppression)},ec=${String(settings.echoCancellation)},agc=${String(settings.autoGainControl)},support=${Boolean(supported.noiseSuppression)},rate=${settings.sampleRate ?? '?'}` }), keepalive: true }).catch(() => undefined);
+      if (!result.confirmed && enabled) setDeviceError('Браузер не подтвердил включение штатного шумодава для этого микрофона.');
+    });
+    noiseQueue.current = operation;
+    return operation;
   }
-
-  useEffect(() => {
-    if (!deepFilterReady || !noiseSuppression || musicMode || musicModeClaimedRef.current || !deepFilterAvailableForRoom || !localParticipant.isMicrophoneEnabled || deepFilterActive || deepFilterSwitchingRef.current) return;
-    deepFilterSwitchingRef.current = true;
-    void configureNoiseProcessing(true)
-      .catch((error) => setDeviceError(`Не удалось включить экспериментальный шумодав: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`))
-      .finally(() => { deepFilterSwitchingRef.current = false; });
-  }, [deepFilterReady, noiseSuppression, musicMode, deepFilterAvailableForRoom, localParticipant, localParticipant.isMicrophoneEnabled, deepFilterActive]);
-
-  useEffect(() => {
-    const onLocalTrackPublished = () => {
-      if (deepFilterReady && noiseSuppression && !musicMode && !musicModeClaimedRef.current && deepFilterAvailableForRoom) {
-        void startDeepFilter().catch((error) => {
-          setDeviceError(`Не удалось включить DeepFilterNet: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
-        });
-      }
-    };
-    room.on(RoomEvent.LocalTrackPublished, onLocalTrackPublished);
-    return () => { room.off(RoomEvent.LocalTrackPublished, onLocalTrackPublished); };
-  }, [room, deepFilterReady, noiseSuppression, musicMode, deepFilterAvailableForRoom, localParticipant]);
 
   async function toggleNoiseSuppression() {
     const nextValue = !noiseSuppression;
@@ -884,6 +748,26 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
       setDeviceError(`Не удалось изменить шумоподавление: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`);
     }
   }
+
+  useEffect(() => {
+    const applyBrowserProcessing = () => {
+      const enabled = noiseSuppression && !musicMode && !musicModeClaimedRef.current;
+      void configureNoiseProcessing(enabled)
+        .catch((error) => console.warn('Browser audio constraints rejected', error));
+    };
+    applyBrowserProcessing();
+    const onPublished = (publication: { source: Track.Source }) => { if (publication.source === Track.Source.Microphone) applyBrowserProcessing(); };
+    const onUnmuted = (publication: { source: Track.Source }, participant: Participant) => { if (participant.isLocal) onPublished(publication); };
+    const onDeviceChanged = (kind: MediaDeviceKind) => { if (kind === 'audioinput') applyBrowserProcessing(); };
+    room.on(RoomEvent.LocalTrackPublished, onPublished);
+    room.on(RoomEvent.TrackUnmuted, onUnmuted);
+    room.on(RoomEvent.ActiveDeviceChanged, onDeviceChanged);
+    return () => {
+      room.off(RoomEvent.LocalTrackPublished, onPublished);
+      room.off(RoomEvent.TrackUnmuted, onUnmuted);
+      room.off(RoomEvent.ActiveDeviceChanged, onDeviceChanged);
+    };
+  }, [room, localParticipant, noiseSuppression, musicMode]);
 
   async function toggleMusicMode() {
     if (musicModeSwitching) return;
@@ -904,7 +788,7 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
       }
       publishDefaults.audioPreset = nextValue ? AudioPresets.musicHighQualityStereo : AudioPresets.music;
       publishDefaults.forceStereo = nextValue;
-      if (nextValue) await stopDeepFilter();
+
       if (nextValue) {
         noiseSuppressionBeforeMusicRef.current = noiseSuppression;
         onNoiseSuppressionChange(false);
@@ -1123,6 +1007,53 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
     }
   }
 
+  async function attachChatFile(file: File) {
+    if (!file.size || file.size > 20 * 1024 * 1024) { setDeviceError('Размер файла должен быть от 1 байта до 20 МБ.'); return; }
+    try {
+      const response = await fetch('/api/chat/file', { method: 'POST',
+        headers: { ...authorizedHeaders, 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) }, body: file });
+      const message = await response.json() as ChatMessage & { error?: string };
+      if (!response.ok) throw new Error(message.error ?? 'Не удалось отправить файл.');
+      await publishStoredChatMessage(message);
+    } catch (error) { setDeviceError(error instanceof Error ? error.message : 'Не удалось отправить файл.'); }
+  }
+
+  async function downloadChatFile(message: ChatMessage) {
+    if (!message.attachment || activeDownloads.current.has(message.id)) return;
+    activeDownloads.current.add(message.id);
+    const report = (percent: number) => setDownloadProgress((current) => ({ ...current, [message.id]: percent }));
+    report(0);
+    try {
+      const response = await fetch(`/api/chat/files/${encodeURIComponent(message.id)}`, { headers: authorizedHeaders });
+      if (!response.ok) throw new Error('Файл недоступен или срок хранения истёк.');
+      const expected = message.attachment.bytes;
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('Браузер не поддерживает потоковое скачивание.');
+      const chunks: BlobPart[] = [];
+      let total = 0;
+      let previousPercent = -1;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > expected || total > 20 * 1024 * 1024) throw new Error('Некорректный размер файла.');
+          chunks.push(new Uint8Array(value));
+          const percent = Math.min(99, Math.floor(total * 100 / expected));
+          if (percent !== previousPercent) { previousPercent = percent; report(percent); }
+        }
+      } catch (error) { await reader.cancel().catch(() => undefined); throw error; }
+      finally { reader.releaseLock(); }
+      if (total !== expected) throw new Error('Файл скачан не полностью.');
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }));
+      const link = document.createElement('a');
+      link.href = url; link.download = message.attachment.name; link.click();
+      report(100);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { report(-1); setDeviceError(error instanceof Error ? error.message : 'Не удалось скачать файл.'); }
+    finally { activeDownloads.current.delete(message.id); }
+  }
+
   return (
     <main className="conference">
       <header>
@@ -1133,8 +1064,8 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
           <span className={`network-quality network-quality--${networkQuality}`} title={`Качество сети: ${networkQuality === 'excellent' ? 'отличное' : networkQuality === 'good' ? 'нормальное' : networkQuality === 'poor' ? 'плохое' : networkQuality === 'reconnecting' ? 'переподключение' : 'определяется'}`}>
             <NetworkIcon quality={networkQuality} />
           </span>
-          <button type="button" className={`noise-toggle${noiseSuppression ? ' is-on' : ''}`} onClick={() => void toggleNoiseSuppression()} disabled={musicMode || musicModeSwitching}>
-            Шумодав{deepFilterAvailableForRoom ? deepFilterUnavailable ? ' (браузер)' : ' (ДФ)' : ''}: {noiseSuppression ? 'вкл' : 'выкл'}
+          <button type="button" className={`noise-toggle${noiseSuppression ? ' is-on' : ''}`} title={noiseStatus} onClick={() => void toggleNoiseSuppression()} disabled={musicMode || musicModeSwitching}>
+            Шумодав: {noiseSuppression ? 'вкл' : 'выкл'}
           </button>
           <button
             type="button"
@@ -1215,11 +1146,11 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
         )}
       </section>
       {chatOpen && <LayoutDivider onPointerDown={startChatResize} />}
-      {chatOpen && <ChatPanel messages={chatMessages} draft={chatDraft} onDraftChange={setChatDraft} onSend={sendChatMessage} onPasteImage={pasteChatImage} onDelete={deleteChatMessage} onReaction={toggleChatReaction} onClose={() => setChatOpen(false)} />}
+      {chatOpen && <ChatPanel messages={chatMessages} downloadProgress={downloadProgress} draft={chatDraft} onDraftChange={setChatDraft} onSend={sendChatMessage} onPasteImage={pasteChatImage} onAttach={attachChatFile} onDownload={downloadChatFile} onDelete={deleteChatMessage} onReaction={toggleChatReaction} onClose={() => setChatOpen(false)} />}
       </div>
       {nameEditorOpen && <div className="name-editor-backdrop" onClick={() => setNameEditorOpen(false)}><form className="name-editor" onSubmit={(event) => void saveName(event)} onClick={(event) => event.stopPropagation()}><h2>Изменить имя</h2><input autoFocus value={nameDraft} maxLength={32} onChange={(event) => setNameDraft(event.target.value)} /><div><button type="button" onClick={() => setNameEditorOpen(false)}>Отмена</button><button>Сохранить</button></div></form></div>}
       {adminOpen && <div className="name-editor-backdrop" onClick={() => { setAdminOpen(false); setAdminAuthorized(false); setAdminPin(''); }}><form className="name-editor admin-panel" onSubmit={(event) => void verifyAdmin(event)} onClick={(event) => event.stopPropagation()}>{!adminAuthorized ? <><h2>PIN администратора</h2><input autoFocus type="password" inputMode="numeric" value={adminPin} onChange={(event) => setAdminPin(event.target.value)} /><div><button type="button" onClick={() => setAdminOpen(false)}>Отмена</button><button>Открыть</button></div></> : <><h2>Участники комнаты</h2><div className="admin-participants">{adminParticipants.map((participant) => <div key={participant.identity}><span>{participant.name}</span><button type="button" onClick={() => void removeAdminParticipant(participant)}>Отключить</button></div>)}</div><div><button type="button" onClick={() => void loadAdminParticipants()}>Обновить</button><button type="button" onClick={() => setAdminOpen(false)}>Закрыть</button></div></>}</form></div>}
-      <RoomAudioRenderer volume={soundEnabled ? 1 : 0} />
+      <ParticipantAudioRenderer soundEnabled={soundEnabled} resolveVolume={resolveParticipantVolume} subscribe={subscribeToVolumes} getRevision={getVolumeRevision} />
       <div className="bottom-controls">
         <div className="media-controls">
           <AudioOutputControl room={room} enabled={soundEnabled} initialDeviceId={getBrowserProfileSettings().audioOutputDeviceId} onToggle={() => setSoundEnabled((enabled) => !enabled)} onDeviceChange={(deviceId) => updateBrowserProfileSettings({ audioOutputDeviceId: deviceId })} onError={setDeviceError} />
@@ -1256,7 +1187,9 @@ function LayoutDivider({ onPointerDown }: { onPointerDown: (event: ReactPointerE
   return <div className="layout-divider" onPointerDown={onPointerDown} role="separator" aria-orientation="vertical" aria-label="Изменить ширину ленты участников" />;
 }
 
-function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDelete, onReaction, onClose }: { messages: ChatMessage[]; draft: string; onDraftChange: (value: string) => void; onSend: (event: React.FormEvent) => Promise<void>; onPasteImage: (event: ClipboardEvent<HTMLTextAreaElement>) => Promise<void>; onDelete: (message: ChatMessage) => Promise<void>; onReaction: (message: ChatMessage, emoji: string) => Promise<void>; onClose: () => void }) {
+function ChatPanel({ messages, downloadProgress, draft, onDraftChange, onSend, onPasteImage, onAttach, onDownload, onDelete, onReaction, onClose }: { messages: ChatMessage[]; downloadProgress: Record<string, number>; draft: string; onDraftChange: (value: string) => void; onSend: (event: React.FormEvent) => Promise<void>; onPasteImage: (event: ClipboardEvent<HTMLTextAreaElement>) => Promise<void>; onAttach: (file: File) => Promise<void>; onDownload: (message: ChatMessage) => Promise<void>; onDelete: (message: ChatMessage) => Promise<void>; onReaction: (message: ChatMessage, emoji: string) => Promise<void>; onClose: () => void }) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
   const messagesElement = useRef<HTMLDivElement>(null);
   const draftElement = useRef<HTMLTextAreaElement>(null);
   const previousMessageIdsRef = useRef<Set<string>>(new Set());
@@ -1323,18 +1256,27 @@ function ChatPanel({ messages, draft, onDraftChange, onSend, onPasteImage, onDel
     <aside className="chat-panel" aria-label="Чат комнаты">
       <div className="chat-panel-header"><strong>Чат комнаты</strong><button type="button" onClick={onClose} aria-label="Закрыть чат">×</button></div>
       <div className="chat-messages" aria-live="polite" ref={messagesElement} onScroll={updateChatScrollPosition}>
-        {messages.length === 0 ? <p className="chat-empty">Сообщения существуют только пока вы подключены к комнате.</p> : messages.map((message) => (
+        {messages.length === 0 ? <p className="chat-empty">Сообщения и файлы хранятся 24 часа.</p> : messages.map((message) => (
           <article className={`chat-message${message.own ? ' is-own' : ''}`} key={message.id}>
             <strong>{message.own ? 'Вы' : message.author}</strong>
             {message.text && <span>{message.text}</span>}
+            {message.attachment && <button className="chat-attachment" type="button" disabled={downloadProgress[message.id] >= 0 && downloadProgress[message.id] < 100} onClick={() => void onDownload(message)}>📎 {message.attachment.name}<small>{(message.attachment.bytes / 1024 / 1024).toFixed(2)} МБ · Скачать</small>
+              {downloadProgress[message.id] !== undefined && <span role="status">{downloadProgress[message.id] === 100 ? 'Скачано: 100%' : downloadProgress[message.id] < 0 ? 'Скачивание прервано' : `Скачивание: ${downloadProgress[message.id]}%`}</span>}
+              {downloadProgress[message.id] >= 0 && downloadProgress[message.id] < 100 && <progress max={100} value={downloadProgress[message.id]} />}
+            </button>}
             {message.imageUrl && <button type="button" className="chat-image-button" onClick={() => setPreviewImageUrl(message.imageUrl!)}><img src={message.imageUrl} alt="Открыть картинку" onLoad={keepLoadedImageVisible} /></button>}
             <div className="chat-message-footer"><MessageReactions message={message} onReaction={onReaction} /><div className="chat-message-meta"><time>{new Date(message.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>{message.own && <button type="button" className="chat-delete-button" onClick={() => setMessageToDelete(message)} aria-label="Удалить сообщение" title="Удалить сообщение">×</button>}</div></div>
           </article>
         ))}
       </div>
       <form className="chat-form" onSubmit={(event) => void onSend(event)}>
+        <input ref={fileInput} type="file" hidden onChange={(event) => {
+          const file = event.target.files?.[0]; event.target.value = '';
+          if (file) { setUploading(true); void onAttach(file).finally(() => setUploading(false)); }
+        }} />
+        <button className="chat-attach-button" type="button" disabled={uploading} onClick={() => fileInput.current?.click()} title="Прикрепить файл до 20 МБ · хранится 24 часа" aria-label="Прикрепить файл">{uploading ? '…' : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 12l6.5-6.5a3.5 3.5 0 0 1 5 5L10 20a5 5 0 0 1-7-7L13 3M6 15l9.5-9.5" /></svg>}</button>
         <textarea ref={draftElement} value={draft} rows={1} maxLength={500} onChange={(event) => onDraftChange(event.target.value)} onPaste={(event) => void onPasteImage(event)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder="Написать сообщение" aria-label="Сообщение" />
-        <button type="submit" aria-label="Отправить сообщение">↑</button>
+        <button className="chat-send-button" type="submit" aria-label="Отправить сообщение"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3 22 12 3 21 5 13 14 12 5 11Z" /></svg></button>
       </form>
       {previewImageUrl && <div className="image-preview-backdrop" role="presentation" onClick={() => setPreviewImageUrl(null)}>
         <div className="image-preview-dialog" role="dialog" aria-modal="true" aria-label="Просмотр картинки" onClick={(event) => event.stopPropagation()}>
@@ -1459,7 +1401,6 @@ function ParticipantVideo({
   onSelect: () => void;
   onEditName?: () => void;
 }) {
-  const room = useRoomContext();
   const { track } = participant;
   const name = participant.participant.name || participant.participant.identity;
   const label = participant.label ?? (participant.participant.isLocal ? `${name} (вы)` : name);
@@ -1468,7 +1409,6 @@ function ParticipantVideo({
   const isMicrophoneEnabled = participant.participant.isMicrophoneEnabled;
   const isCameraEnabled = participant.participant.isCameraEnabled;
   const isRemote = isRemoteParticipant(participant.participant);
-  const remoteParticipant = isRemote ? participant.participant as RemoteParticipant : undefined;
   const remoteNetworkQuality = isRemote ? networkQualityFromParticipant(participant.participant) : 'unknown';
   const legacyVolumeKey = name.trim();
   const participantProfileId = participant.participant.attributes['call.profile'];
@@ -1483,26 +1423,10 @@ function ParticipantVideo({
     if (participantProfileId && !participantVolumeByName.has(volumeKey) && participantVolumeByName.has(legacyVolumeKey)) {
       saveParticipantVolume(volumeKey, savedVolume);
     }
-    const applySavedVolume = () => remoteParticipant?.setVolume(savedVolume);
-    const timers: number[] = [];
-    const applyAfterAudioAttach = () => {
-      applySavedVolume();
-      // RoomAudioRenderer creates its media element just after subscription and initially sets its own volume.
-      // Reapply after it has attached the element, otherwise a stored 0% only appears in the slider.
-      [0, 250, 1000].forEach((delay) => timers.push(window.setTimeout(applySavedVolume, delay)));
-    };
     setVolume(savedVolume);
     participantVolumeByIdentity.set(participant.participant.identity, savedVolume);
-    applyAfterAudioAttach();
-    const onTrackSubscribed = (_track: unknown, _publication: unknown, remoteParticipant: Participant) => {
-      if (remoteParticipant.identity === participant.participant.identity) applyAfterAudioAttach();
-    };
-    room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
-    return () => {
-      room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
-      timers.forEach((timer) => window.clearTimeout(timer));
-    };
-  }, [isRemote, legacyVolumeKey, participant.participant, participantProfileId, remoteParticipant, room, volumeKey]);
+    notifyVolumesChanged();
+  }, [isRemote, legacyVolumeKey, participant.participant, participantProfileId, volumeKey]);
 
   useEffect(() => () => window.clearTimeout(volumeCloseTimer.current), []);
 
@@ -1516,7 +1440,6 @@ function ParticipantVideo({
     setVolume(value);
     participantVolumeByIdentity.set(participant.participant.identity, value);
     saveParticipantVolume(volumeKey, value);
-    remoteParticipant?.setVolume(value);
     scheduleVolumeClose();
   }
 
@@ -1554,7 +1477,7 @@ function ParticipantVideo({
       {isRemote && <span className={`participant-network-quality network-quality--${remoteNetworkQuality}`} title={`Качество сети ${label}: ${networkQualityLabel(remoteNetworkQuality)}`}><NetworkIcon quality={remoteNetworkQuality} /></span>}
       {isRemote && <div className="participant-volume" onClick={(event) => event.stopPropagation()}>
         <button type="button" onClick={toggleVolume} aria-label={`Громкость: ${Math.round(volume * 100)}%`}><VolumeIcon /></button>
-        {volumeOpen && <div className="participant-volume-popover"><input type="range" min="0" max="1" step="0.05" value={volume} onChange={(event) => updateVolume(Number(event.target.value))} aria-label={`Громкость ${label}`} /><span>{Math.round(volume * 100)}%</span></div>}
+        {volumeOpen && <div className="participant-volume-popover"><input type="range" min="0" max="2" step="0.05" value={volume} onChange={(event) => updateVolume(Number(event.target.value))} aria-label={`Громкость ${label}`} /><span>{Math.round(volume * 100)}%</span></div>}
       </div>}
       <span className="media-state-icons">
         {(!track || !isCameraEnabled) && <MediaDisabledIcon kind="camera" />}
@@ -1695,6 +1618,8 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
     }
     setPending(true);
     setError('');
+    // Unlock playback while a manual join still has the browser's user gesture.
+    void getPlaybackContext().resume().catch(() => undefined);
     try {
       const response = await fetch('/api/connection-details', {
         method: 'POST',
@@ -1783,6 +1708,7 @@ function App() {
     const initialCameraDeviceId = cameraDeviceIdRef.current;
     const initialMicrophoneDeviceConstraint = initialMicrophoneDeviceId === 'default' ? 'default' : { exact: initialMicrophoneDeviceId };
     return {
+      webAudioMix: { audioContext: getPlaybackContext() },
       adaptiveStream: true,
       dynacast: true,
         // Keep the legacy two-PC flow: the SDK's single-PC reconnect configuration
@@ -1820,9 +1746,7 @@ function App() {
       token={details.token}
       serverUrl={details.serverUrl}
       connect
-      // Do not feed the custom processor state back into LiveKitRoom options. Changing
-      // these options while a processor is attached recreates the microphone
-      // and causes an endless browser/custom-processor switching loop.
+      // Keep Room creation options stable; apply live microphone settings through the SDK.
       audio={microphoneEnabled ? { deviceId: microphoneDeviceConstraint, echoCancellation: noiseSuppression && !musicMode, noiseSuppression: noiseSuppression && !musicMode, autoGainControl: noiseSuppression && !musicMode, channelCount: musicMode ? 2 : undefined } : false}
       video={cameraEnabled ? cameraCaptureOptions : false}
       options={liveKitRoomOptions}

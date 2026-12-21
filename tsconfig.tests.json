@@ -11,6 +11,7 @@
   },
   "include": [
     "src/participantVolumeSettings.ts",
+    "server/**/*.ts",
     "tests/**/*.test.ts"
   ]
 }

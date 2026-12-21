@@ -4,6 +4,9 @@ import path from 'node:path';
 import express from 'express';
 import { createServer } from 'node:http';
 import { installLocalSignaling } from './localSignaling.js';
+import { installFriends } from './friends.js';
+import { createAndroidReleaseReader } from './androidRelease.js';
+import { ChatFileStore, FileStorageError, MAX_FILE_BYTES, safeAttachmentName, validStoredFileName } from './chatFiles.js';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 
 const app = express();
@@ -37,6 +40,12 @@ const screenShareLocks = new Map<string, { identity: string; expiresAt: number }
 const musicModeLocks = new Map<string, { identity: string; ownerName: string; expiresAt: number }>();
 const chatDataPath = process.env.CHAT_DATA_PATH ?? path.join(process.cwd(), 'data', 'chat.json');
 const chatImagesDirectory = path.join(path.dirname(chatDataPath), 'images');
+const positiveMegabytes = (value: string | undefined, fallback: number) => value && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) * 1024 * 1024 : fallback;
+const chatFiles = new ChatFileStore(path.join(path.dirname(chatDataPath), 'files'),
+  positiveMegabytes(process.env.CHAT_FILES_QUOTA_MB, 200 * 1024 * 1024),
+  positiveMegabytes(process.env.CHAT_FILES_MIN_FREE_MB, 1024 * 1024 * 1024), undefined, () => totalChatImageBytes);
+const androidApkPath = path.resolve(path.dirname(chatDataPath), 'downloads', 'Voices.apk');
+const readAndroidRelease = createAndroidReleaseReader(androidApkPath);
 const knownNamesPath = path.join(path.dirname(chatDataPath), 'known-names.json');
 const chatRetentionMs = 24 * 60 * 60 * 1000;
 const knownNameRetentionMs = 365 * 24 * 60 * 60 * 1000;
@@ -53,7 +62,7 @@ const maxChatImageBytes = 500 * 1024 * 1024;
 const maxRoomImageBytes = 100 * 1024 * 1024;
 type StoredReaction = { identity: string; author: string; reactedAt: number };
 type StoredReactionEntry = string | StoredReaction;
-type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string; imageBytes?: number; reactions?: Record<string, StoredReactionEntry[]> };
+type StoredChatMessage = { id: string; roomId: string; author: string; text: string; sentAt: number; identity?: string; imageFileName?: string; imageBytes?: number; attachment?: { fileName: string; name: string; bytes: number }; reactions?: Record<string, StoredReactionEntry[]> };
 type KnownName = { name: string; lastSeenAt: number };
 type AppSession = { identity: string; roomId: string; expiresAt: number };
 let chatMessages: StoredChatMessage[] = [];
@@ -85,8 +94,8 @@ function createAppSessionToken(session: AppSession) {
   return `${payload}.${signature}`;
 }
 
-function readAppSession(request: express.Request): AppSession | undefined {
-  const authorization = request.get('authorization') ?? '';
+function readAppSession(request: express.Request, header = 'authorization'): AppSession | undefined {
+  const authorization = request.get(header) ?? '';
   if (!authorization.startsWith('Bearer ')) return undefined;
   const [payload, signature, extra] = authorization.slice('Bearer '.length).split('.');
   if (!payload || !signature || extra) return undefined;
@@ -142,8 +151,7 @@ const telemetryEvents = new Set([
   'media-devices-error',
   'active-device-changed',
   'connection-quality',
-  'deepfilter-error',
-  'deepfilter-status',
+  'browser-noise-settings',
   'music-mode-settings',
   'camera-buffer-repack',
 ]);
@@ -162,6 +170,13 @@ app.post('/api/telemetry', (request, response) => {
   const participantId = session.identity.split(':', 1)[0];
   console.info(JSON.stringify({ type: 'call-telemetry', at: new Date().toISOString(), event, detail, roomId, participantId, networkKey: getNetworkKey(request) }));
   response.status(204).end();
+});
+
+const directChats = installFriends(app, path.join(path.dirname(chatDataPath), 'friends.json'), allowRequest, chatFiles, () => chatReady, async request => {
+  const session = readAppSession(request, 'x-voices-call-token');
+  if (!session) return undefined;
+  const name = await getParticipantDisplayName(session.roomId, session.identity);
+  return name ? { roomId: session.roomId, name } : undefined;
 });
 
 app.get('/api/rooms', async (_request, response) => {
@@ -202,6 +217,11 @@ async function loadChatMessages() {
         && typeof (message as StoredChatMessage).sentAt === 'number'
         && ((message as StoredChatMessage).identity === undefined || (typeof (message as StoredChatMessage).identity === 'string' && (message as StoredChatMessage).identity!.length <= 100))
         && ((message as StoredChatMessage).imageFileName === undefined || /^[0-9a-f-]{36}\.(?:jpg|png|webp|gif)$/.test((message as StoredChatMessage).imageFileName!))
+        && ((message as StoredChatMessage).attachment === undefined || (validStoredFileName((message as StoredChatMessage).attachment?.fileName)
+          && typeof (message as StoredChatMessage).attachment?.name === 'string'
+          && (message as StoredChatMessage).attachment!.name.length <= 180
+          && Number.isSafeInteger((message as StoredChatMessage).attachment?.bytes)
+          && (message as StoredChatMessage).attachment!.bytes > 0 && (message as StoredChatMessage).attachment!.bytes <= MAX_FILE_BYTES))
         && ((message as StoredChatMessage).reactions === undefined || isValidReactions((message as StoredChatMessage).reactions)),
       ));
     }
@@ -210,6 +230,9 @@ async function loadChatMessages() {
   }
   purgeExpiredChatMessages();
   await reconcileChatImages();
+  const keep = await directChats.fileNames();
+  for (const message of chatMessages) if (message.attachment) keep.add(message.attachment.fileName);
+  await chatFiles.reconcile(keep);
 }
 
 async function reconcileChatImages() {
@@ -332,6 +355,7 @@ function purgeExpiredChatMessages() {
   const expiredMessages = chatMessages.filter((message) => message.sentAt < cutoff);
   chatMessages = chatMessages.filter((message) => message.sentAt >= cutoff);
   expiredMessages.forEach((message) => {
+    if (message.attachment) void chatFiles.remove(message.attachment.fileName);
     if (message.imageFileName) {
       totalChatImageBytes = Math.max(0, totalChatImageBytes - (message.imageBytes ?? 0));
       void fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
@@ -353,7 +377,9 @@ function saveChatMessages() {
 const chatReady = loadChatMessages();
 const knownNamesReady = loadKnownNames();
 setInterval(() => {
+  void directChats.purgeExpiredMessages();
   if (purgeExpiredChatMessages()) void saveChatMessages();
+  void chatFiles.retryDeletes();
   if (purgeKnownNames()) void saveKnownNames();
   const now = Date.now();
   requestLimits.forEach((record, key) => { if (record.resetAt <= now) requestLimits.delete(key); });
@@ -548,6 +574,20 @@ app.post('/api/music-mode/release', (request, response) => {
   response.status(204).end();
 });
 
+app.get('/api/android/apk', (_request, response) => {
+  response.set({ 'Content-Type': 'application/vnd.android.package-archive', 'Cache-Control': 'no-store' });
+  response.download(androidApkPath, 'Voices.apk', error => {
+    if (error && !response.headersSent) response.status(404).json({ error: 'Сборка приложения пока не опубликована.' });
+  });
+});
+
+app.get('/api/android/version', async (request, response) => {
+  if (!allowRequest(request, response, 'android-version', 60, 60 * 1000)) return;
+  response.set('Cache-Control', 'no-store');
+  try { response.json(await readAndroidRelease()); }
+  catch { response.status(404).json({ error: 'Сборка приложения пока не опубликована.' }); }
+});
+
 app.get('/api/chat', async (request, response) => {
   const roomId = typeof request.query.roomId === 'string' ? request.query.roomId : '';
   const session = requireAppSession(request, response, roomId);
@@ -617,17 +657,95 @@ app.post('/api/chat/image', async (request, response) => {
     return;
   }
   const roomImageBytes = chatMessages.reduce((total, message) => total + (message.roomId === roomId ? message.imageBytes ?? 0 : 0), 0);
-  if (totalChatImageBytes + image.length > maxChatImageBytes || roomImageBytes + image.length > maxRoomImageBytes) {
+  if (totalChatImageBytes + image.length > maxChatImageBytes || roomImageBytes + image.length > maxRoomImageBytes
+    || chatFiles.allocatedBytes + totalChatImageBytes + image.length > chatFiles.capacity) {
     response.status(507).json({ error: 'Для картинок в чате временно закончилось выделенное место.' });
     return;
   }
   await fs.mkdir(chatImagesDirectory, { recursive: true });
-  await fs.writeFile(path.join(chatImagesDirectory, imageFileName), image);
+  const imageDisk = await fs.statfs(chatImagesDirectory);
+  if (imageDisk.bavail * imageDisk.bsize - image.length < chatFiles.minimumFree) {
+    response.status(507).json({ error: 'На сервере осталось мало свободного места.' }); return;
+  }
+  // Disk inspection yielded to other requests; recheck the combined quota now.
+  if (chatFiles.allocatedBytes + totalChatImageBytes + image.length > chatFiles.capacity) {
+    response.status(507).json({ error: 'Для вложений временно закончилось выделенное место.' }); return;
+  }
+  // Reserve before writing so simultaneous file/image uploads share the same quota.
   totalChatImageBytes += image.length;
+  try {
+  await fs.writeFile(path.join(chatImagesDirectory, imageFileName), image);
+  } catch (error) { totalChatImageBytes -= image.length; throw error; }
   const message: StoredChatMessage = { id: crypto.randomUUID(), roomId, author, text: '', sentAt: Date.now(), identity, imageFileName, imageBytes: image.length };
   chatMessages.push(message);
   await saveChatMessages();
   response.status(201).json(toChatResponse(message, identity));
+});
+
+// Raw binary, not base64 or multipart: stream to disk without buffering a file in RAM.
+app.post('/api/chat/file', async (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'chat-file', 20, 60 * 60 * 1000)) return;
+  if (!request.is('application/octet-stream')) { response.status(415).json({ error: 'Ожидался файл.' }); return; }
+  const length = Number(request.get('Content-Length'));
+  if (!Number.isSafeInteger(length) || length < 1 || length > MAX_FILE_BYTES) { response.status(413).json({ error: 'Файл должен быть от 1 байта до 20 МБ.' }); return; }
+  let name: string;
+  try { name = safeAttachmentName(decodeURIComponent(request.get('X-File-Name') ?? 'file')); }
+  catch { response.status(400).json({ error: 'Некорректное имя файла.' }); return; }
+  await chatReady;
+  if (purgeExpiredChatMessages()) await saveChatMessages();
+  const author = await getParticipantDisplayName(session.roomId, session.identity);
+  if (!author) { response.status(409).json({ error: 'Участник уже не подключён к комнате.' }); return; }
+  if (chatMessages.filter((message) => message.roomId === session.roomId).length >= maxMessagesPerRoom) {
+    response.status(429).json({ error: 'В комнате слишком много сообщений.' }); return;
+  }
+  try {
+    const stored = await chatFiles.upload(request, length);
+    const message: StoredChatMessage = { id: crypto.randomUUID(), roomId: session.roomId, identity: session.identity,
+      author, text: '', sentAt: Date.now(), attachment: { ...stored, name } };
+    chatMessages.push(message);
+    await saveChatMessages();
+    response.status(201).json(toChatResponse(message, session.identity));
+  } catch (error) {
+    if (!response.destroyed) response.status(error instanceof FileStorageError ? error.status : 500)
+      .json({ error: error instanceof FileStorageError ? error.message : 'Не удалось сохранить файл.' });
+  }
+});
+
+app.get('/api/chat/files/:messageId', async (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'chat-file-read', 60, 60 * 1000)) return;
+  await chatReady;
+  const message = chatMessages.find((item) => item.id === request.params.messageId && item.roomId === session.roomId && item.sentAt > Date.now() - chatRetentionMs);
+  if (!message?.attachment) { response.status(404).json({ error: 'Файл удалён или истёк срок хранения.' }); return; }
+  response.set({ 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, no-store',
+    'Content-Disposition': `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeAttachmentName(message.attachment.name)).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16)}`)}` });
+  response.sendFile(path.join(chatFiles.directory, message.attachment.fileName), (error) => {
+    if (error && !response.headersSent) response.status(404).end();
+  });
+});
+
+app.post('/api/chat/:messageId/edit', async (request, response) => {
+  const session = requireAppSession(request, response);
+  if (!session || !allowRequest(request, response, 'chat-write', 60, 60 * 1000)) return;
+  await chatReady;
+  const message = chatMessages.find(item => item.id === request.params.messageId && item.roomId === session.roomId);
+  if (!message || message.sentAt <= Date.now() - chatRetentionMs) {
+    response.status(404).end();
+    return;
+  }
+  if (!session.identity || message.identity !== session.identity) {
+    response.status(403).json({ error: 'Можно изменить только своё сообщение из текущего подключения.' });
+    return;
+  }
+  const text = typeof request.body?.text === 'string' ? request.body.text.trim() : '';
+  if (!text || text.length > 500 || message.attachment || message.imageFileName) {
+    response.status(400).json({ error: 'Некорректное текстовое сообщение.' });
+    return;
+  }
+  message.text = text;
+  await saveChatMessages();
+  response.json(toChatResponse(message, session.identity));
 });
 
 app.delete('/api/chat/:messageId', async (request, response) => {
@@ -646,6 +764,7 @@ app.delete('/api/chat/:messageId', async (request, response) => {
     return;
   }
   chatMessages.splice(messageIndex, 1);
+  if (message.attachment) await chatFiles.remove(message.attachment.fileName);
   if (message.imageFileName) {
     totalChatImageBytes = Math.max(0, totalChatImageBytes - (message.imageBytes ?? 0));
     await fs.unlink(path.join(chatImagesDirectory, message.imageFileName)).catch(() => undefined);
@@ -729,7 +848,9 @@ function toChatResponse(message: StoredChatMessage, identity?: string) {
       truncated: entries.length > 10,
     };
   });
-  return { id: message.id, author: message.author, text: message.text, sentAt: message.sentAt, imageUrl: message.imageFileName ? `/api/chat-images/${message.imageFileName}` : undefined, own: Boolean(identity && message.identity === identity), reactions };
+  return { id: message.id, author: message.author, text: message.text, sentAt: message.sentAt, imageUrl: message.imageFileName ? `/api/chat-images/${message.imageFileName}` : undefined,
+    attachment: message.attachment ? { name: message.attachment.name, bytes: message.attachment.bytes, url: `/api/chat/files/${message.id}` } : undefined,
+    own: Boolean(identity && message.identity === identity), reactions };
 }
 
 app.post('/api/connection-details', async (request, response) => {
@@ -774,7 +895,6 @@ app.post('/api/connection-details', async (request, response) => {
 
 const staticDirectory = path.join(process.cwd(), 'dist');
 app.use('/api/chat-images', express.static(chatImagesDirectory, { fallthrough: false, maxAge: '1d' }));
-app.use('/deepfilternet', express.static(path.join(staticDirectory, 'deepfilternet'), { fallthrough: false, immutable: true, maxAge: '30d' }));
 app.use(express.static(staticDirectory));
 app.get('/*splat', (_request, response) => response.sendFile(path.join(staticDirectory, 'index.html')));
 app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {

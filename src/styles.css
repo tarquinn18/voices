@@ -164,3 +164,12 @@ button:hover { background: #9692ff; } button:disabled { opacity: .6; cursor: wai
   .participant-strip { grid-auto-flow: column; grid-auto-columns: minmax(150px, 44%); grid-template-rows: 1fr; overflow-x: auto; overflow-y: hidden; padding-right: 0; padding-bottom: 2px; }
   .participant-video--thumbnail { min-height: 0; }
 }
+.chat-attachment { display: flex; flex-direction: column; gap: 5px; text-align: left; padding: 10px; background: #303044; border: 1px solid #52526a; border-radius: 8px; color: inherit; overflow-wrap: anywhere; max-width: 100%; }
+.chat-attachment small { opacity: .7; }
+.chat-form { grid-template-columns: 28px minmax(0, 1fr) 32px; }
+.chat-form .chat-attach-button, .chat-form .chat-attach-button:hover { display: grid; place-items: center; width: 28px; height: 40px; align-self: end; background: transparent; padding: 0; color: #d3d1ed; }
+.chat-attach-button svg { width: 22px; height: 22px; }
+.chat-form .chat-send-button { width: 32px; height: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; align-self: end; margin-bottom: 4px; }
+.chat-send-button svg { width: 20px; height: 20px; }
+.chat-attachment progress { width: 100%; accent-color: #9c95ff; }
+.chat-attachment [role="status"] { font-size: 12px; font-weight: 400; }

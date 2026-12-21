@@ -11,7 +11,7 @@ dist-server
 data
 logs
 artifacts
+desktop
 *.log
 *.tar
 *.tar.gz
-!public/deepfilternet/v3/models/DeepFilterNet3_onnx.tar.gz
