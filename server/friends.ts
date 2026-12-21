@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { allowedChatReactions } from './chatReactions.js';
 import { ChatFileStore, FileStorageError, safeAttachmentName, validStoredFileName } from './chatFiles.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { friendPushConfigured, sendFriendPush } from './friendPush.js';
 type Profile = { code: string; name: string; pushToken?: string };
 type Link = { from: string; to: string; accepted: boolean };
 type DirectMessage = { from: string; to: string; id: string; text: string; at: number;
+  reactions?: Record<string, { sender: boolean; author: string; reactedAt: number }[]>;
   attachment?: { name: string; bytes: number; fileName: string } };
 type Store = { profiles: Record<string, Profile>; links: Link[]; directMessages?: DirectMessage[] };
 const directChatLimit = 100;
@@ -24,6 +26,10 @@ const between = (link: { from: string; to: string }, a: string, b: string) =>
 
 const viewMessage = (message: DirectMessage, key: string) => ({
   id: message.id, text: message.text, at: message.at, mine: message.from === key,
+  reactions: Object.entries(message.reactions ?? {}).map(([emoji, entries]) => ({
+    emoji, count: entries.length, own: entries.some(entry => entry.sender === (message.from === key)),
+    recent: entries.map(({ author, reactedAt }) => ({ author, reactedAt })), truncated: false,
+  })),
   attachment: message.attachment && { name: message.attachment.name, bytes: message.attachment.bytes },
 });
 
@@ -243,6 +249,24 @@ export function installFriends(app: Express, file: string, limit: Limit,
     res.sendFile(path.join(files.directory, attachment.fileName), error => {
       if (error && !res.headersSent) res.status(404).end();
     });
+  }));
+
+  app.post('/api/friends/chat/:code/:id/reactions', route(true, 'friends-chat-react', 60, (db, key, req) => {
+    const other = directPeer(db, key, req.params.code);
+    // Both authors can independently generate the same message ID.
+    const { emoji, mine } = req.body ?? {};
+    if (typeof mine !== 'boolean' || !allowedChatReactions.has(emoji)) throw new FriendError(400, 'Некорректная реакция.');
+    const message = db.directMessages?.find(item => item.id === req.params.id &&
+      item.from === (mine ? key : other) && item.to === (mine ? other : key));
+    if (!message) throw new FriendError(404, 'Сообщение не найдено.');
+    const reactions = message.reactions ??= {};
+    const entries = reactions[emoji] ?? [];
+    const index = entries.findIndex(entry => entry.sender === mine);
+    if (index >= 0) entries.splice(index, 1);
+    else entries.push({ sender: mine, author: db.profiles[key].name, reactedAt: Date.now() });
+    if (entries.length) reactions[emoji] = entries;
+    else delete reactions[emoji];
+    return viewMessage(message, key);
   }));
 
   app.post('/api/friends/chat/:code/:id/:action', route(true, 'friends-chat-change', 45, (db, key, req) => {

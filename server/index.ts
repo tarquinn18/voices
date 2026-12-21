@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { allowedChatReactions } from './chatReactions.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -54,7 +55,6 @@ const profileCookieMaxAgeMs = 365 * 24 * 60 * 60 * 1000;
 const adminPin = process.env.ADMIN_PIN ?? '';
 const adminAttempts = new Map<string, { failures: number; blockedUntil: number }>();
 const requestLimits = new Map<string, { count: number; resetAt: number }>();
-const allowedChatReactions = new Set(['👍', '❤️', '😂', '😮', '😢', '😡', '🎲', '🔥', '👏', '💯', '🤔', '👀', '🙏', '✅', '❌', '⚔️', '✨', '💀', '🤡', '🍿', '🐱', '🎉']);
 const appSessionTtlMs = 12 * 60 * 60 * 1000;
 const featureLockLeaseMs = 2 * 60 * 1000;
 const maxMessagesPerRoom = 500;
