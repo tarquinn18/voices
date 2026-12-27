@@ -8,14 +8,15 @@ import { installLocalSignaling } from './localSignaling.js';
 import { installFriends } from './friends.js';
 import { createAndroidReleaseReader } from './androidRelease.js';
 import { ChatFileStore, FileStorageError, MAX_FILE_BYTES, safeAttachmentName, validStoredFileName } from './chatFiles.js';
-import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import { AccessToken, type RoomConfiguration, RoomServiceClient } from 'livekit-server-sdk';
 
 const app = express();
 const httpServer = createServer(app);
 // The app is reachable only through Caddy, so the one proxy hop supplies the client address.
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT ?? 3000);
-const roomIds = new Set(['room-1', 'room-2', 'room-3', 'room-4', 'room-5', 'room-6']);
+const pairRooms = new Set(['room-7', 'room-8']);
+const roomIds = new Set(['room-1', 'room-2', 'room-3', 'room-4', 'room-5', 'room-6', ...pairRooms]);
 const livekitUrl = process.env.LIVEKIT_URL ?? 'ws://localhost:7880';
 const livekitLocalUrl = process.env.LIVEKIT_LOCAL_URL;
 const livekitLocalHostname = livekitLocalUrl ? new URL(livekitLocalUrl).hostname : undefined;
@@ -183,7 +184,22 @@ app.get('/api/rooms', async (_request, response) => {
   try {
     const activeRooms = await roomService.listRooms([...roomIds]);
     const counts = Object.fromEntries([...roomIds].map((roomId) => [roomId, 0]));
-    activeRooms.forEach((room) => { counts[room.name] = room.numParticipants; });
+    await Promise.all(activeRooms.map(async room => {
+      if (!roomIds.has(room.name)) return;
+      if (!pairRooms.has(room.name)) {
+        counts[room.name] = room.numParticipants;
+        return;
+      }
+      // ListRooms can lag behind joins and departures by several seconds.
+      try {
+        const participants = await roomService.listParticipants(room.name);
+        if (participants.length >= 2) delete counts[room.name];
+        else counts[room.name] = participants.length;
+      } catch {
+        delete counts[room.name];
+      }
+    }));
+    response.set('Cache-Control', 'no-store');
     response.json({ counts });
   } catch (error) {
     console.warn('Unable to read room participant counts', error);
@@ -867,6 +883,22 @@ app.post('/api/connection-details', async (request, response) => {
     return;
   }
 
+  if (pairRooms.has(roomName)) {
+    try {
+      // LiveKit enforces the limit even when two users race for the last seat.
+      const [existing] = await roomService.listRooms([roomName]);
+      const room = existing ?? await roomService.createRoom({ name: roomName, maxParticipants: 2 });
+      if (existing && (await roomService.listParticipants(roomName)).length >= 2) {
+        response.status(409).json({ error: 'Комната занята. Выберите другую комнату.' });
+        return;
+      }
+      if (room.maxParticipants !== 2) throw new Error('Unexpected room capacity');
+    } catch (error) {
+      console.warn('Cannot verify two-person room capacity', error);
+      response.status(503).json({ error: 'Комната временно недоступна.' });
+      return;
+    }
+  }
   const profile = await rememberName(request, response, name);
 
   const identity = `${crypto.randomUUID()}:${name}`;
@@ -877,6 +909,13 @@ app.post('/api/connection-details', async (request, response) => {
     attributes: { 'call.profile': profile.publicId },
   });
 
+  // Keep the cap if the empty room expires before the client connects.
+  if (pairRooms.has(roomName)) {
+    // AccessToken serializes the whole SDK object, including empty tags unsupported
+    // by older LiveKit servers. Only send the field needed for room creation.
+    const config: Pick<RoomConfiguration, 'maxParticipants'> = { maxParticipants: 2 };
+    token.roomConfig = config as RoomConfiguration;
+  }
   token.addGrant({
     room: roomName,
     roomJoin: true,

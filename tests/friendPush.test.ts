@@ -20,6 +20,8 @@ test('room invitations reach the Android handler in background and expire quickl
   assert.equal(message.data.voices_invite_sent_at, '1000');
   assert.match(message.data.voices_invite_id, /^[0-9a-f-]{36}$/);
   assert.notEqual(message.data.voices_invite_id, buildFriendPush('test-device', 'Андрей', 'room-5', 1000).message.data.voices_invite_id);
-  assert.throws(() => buildFriendPush('test-device', 'Андрей', 'room-7'));
+  assert.equal(buildFriendPush('test-device', 'Андрей', 'room-7').message.data.voices_invite_room_name, 'Под дубом');
+  assert.equal(buildFriendPush('test-device', 'Андрей', 'room-8').message.data.voices_invite_room_name, 'Логово Не-Баала');
+  assert.throws(() => buildFriendPush('test-device', 'Андрей', 'room-9'));
   assert.throws(() => buildFriendPush('test-device', 'Андрей', 'toString'));
 });

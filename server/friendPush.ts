@@ -10,6 +10,8 @@ const roomNames: Record<string, string> = {
   'room-1': 'Магическое место', 'room-2': 'Гостиница «У Рина с Ралом»',
   'room-3': 'Подземелье урона кринжом', 'room-4': 'Палатка на Сигиле',
   'room-5': 'Комната отдыха в ярости', 'room-6': 'Зеленая дверь в белой стене',
+  'room-7': 'Под дубом',
+  'room-8': 'Логово Не-Баала',
 };
 
 export function buildFriendPush(device: string, from: string, roomId: string, now = Date.now()) {

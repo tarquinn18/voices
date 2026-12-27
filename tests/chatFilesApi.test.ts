@@ -8,9 +8,33 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-test('file API requires room authentication, persists attachments and deletes bytes with the message', { timeout: 20000 }, async () => {
-  const mock = createServer((_request, response) => {
+test('room admission and authenticated file API', { timeout: 20000 }, async t => {
+  const pairs = new Map<string, { name: string; maxParticipants: number; numParticipants: number }>();
+  const mock = createServer(async (_request, response) => {
     response.setHeader('Content-Type', 'application/json');
+    if (_request.url?.endsWith('/ListRooms') || _request.url?.endsWith('/CreateRoom')) {
+      let raw = '';
+      for await (const chunk of _request) raw += chunk;
+      const options = JSON.parse(raw);
+      if (_request.url.endsWith('/ListRooms')) {
+        // Simulate stale aggregate counts even while two people are connected.
+        response.end(JSON.stringify({ rooms: [...pairs.values()].filter(room => options.names.includes(room.name))
+          .map(room => ({ ...room, numParticipants: 0 })) }));
+        return;
+      }
+      pairs.set(options.name, { ...options, numParticipants: 0 });
+      response.end(raw);
+      return;
+    }
+    if (_request.url?.endsWith('/ListParticipants')) {
+      let raw = '';
+      for await (const chunk of _request) raw += chunk;
+      const room = pairs.get(JSON.parse(raw).room);
+      if (room) {
+        response.end(JSON.stringify({ participants: Array.from({ length: room.numParticipants }, (_, i) => ({ identity: String(i) })) }));
+        return;
+      }
+    }
     response.end(JSON.stringify({ participants: [{ identity: 'alice', name: 'Alice' }] }));
   }).listen(0, '127.0.0.1');
   await once(mock, 'listening');
@@ -39,6 +63,37 @@ test('file API requires room authentication, persists attachments and deletes by
       assert.ok(attempt < 100 && child.exitCode === null, logs || 'Server startup timeout');
       await new Promise(resolve => setTimeout(resolve, 50));
     }
+    await t.test('two-person room disappears at capacity and reopens after departure', async () => {
+      const counts = async () => (await (await fetch(base + '/api/rooms')).json()).counts;
+      const join = (roomId: string) => fetch(base + '/api/connection-details', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Guest', roomId }),
+      });
+      for (const id of ['room-7', 'room-8']) {
+        assert.equal((await counts())[id], 0);
+        const ticket = await (await join(id)).json();
+        const room = pairs.get(id)!;
+        assert.equal(room.maxParticipants, 2);
+        const claims = JSON.parse(Buffer.from(ticket.token.split('.')[1], 'base64url').toString());
+        assert.deepEqual(claims.roomConfig, { maxParticipants: 2 });
+        assert.equal(claims.video.room, id);
+        room.numParticipants = 1;
+        assert.equal((await counts())[id], 1);
+        assert.equal((await join(id)).status, 200);
+        room.numParticipants = 2;
+        assert.equal((await join(id)).status, 409);
+        assert.equal((await counts())[id], undefined);
+      }
+      assert.deepEqual(Object.keys(await counts()), ['room-1','room-2','room-3','room-4','room-5','room-6']);
+      for (const id of ['room-8', 'room-7']) {
+        const room = pairs.get(id)!;
+        room.numParticipants = 1;
+        assert.equal((await counts())[id], 1);
+        assert.equal((await join(id)).status, 200);
+        room.maxParticipants = 9;
+        assert.equal((await join(id)).status, 503);
+      }
+    });
     assert.equal((await fetch(`${base}/api/chat/file`, { method: 'POST' })).status, 401);
     const upload = await fetch(`${base}/api/chat/file`, { method: 'POST', headers: { ...auth,
       'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent('../Тест.txt') }, body: 'hello world' });

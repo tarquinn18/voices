@@ -39,7 +39,7 @@ declare global {
   interface Window { voicesDesktop?: { onToggleMicrophone(callback: () => void): () => void } }
 }
 
-const ROOM_PARTICIPANT_LIMIT = 9;
+const roomCapacity = (id: string) => id === 'room-7' || id === 'room-8' ? 2 : 9;
 const DEBUG_NAMES = ['Вера', 'Денис', 'Елена', 'Марк', 'Ника', 'Олег', 'Саша', 'Юлия'];
 const DEBUG_USER_NAME = 'Андрей Сергеевич';
 const MICROPHONE_DEVICE_KEY = 'call-app.microphone-device-id';
@@ -55,6 +55,8 @@ const ROOMS: RoomInfo[] = [
   { id: 'room-4', name: 'Палатка на Сигиле' },
   { id: 'room-5', name: 'Комната отдыха в ярости' },
   { id: 'room-6', name: 'Зеленая дверь в белой стене' },
+  { id: 'room-7', name: 'Под дубом' },
+  { id: 'room-8', name: 'Логово Не-Баала' },
 ];
 
 type BrowserProfileSettings = {
@@ -882,8 +884,8 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
       setDebugError('Сначала включите камеру: тестовая плитка использует ваш видеотрек.');
       return;
     }
-    if (visualParticipants.length >= ROOM_PARTICIPANT_LIMIT) {
-      setDebugError(`В комнате максимум ${ROOM_PARTICIPANT_LIMIT} участников.`);
+    if (visualParticipants.length >= roomCapacity(currentRoom.id)) {
+      setDebugError(`В комнате максимум ${roomCapacity(currentRoom.id)} человек.`);
       return;
     }
     setDebugError('');
@@ -1085,7 +1087,7 @@ function Conference({ currentRoom, appToken, name, noiseSuppression, musicMode, 
             {screenShareClaimed ? 'Остановить показ' : 'Демонстрация экрана'}
           </button>
           {name === DEBUG_USER_NAME && <button type="button" className="debug-add-button" onClick={addDebugParticipant}>Тест +</button>}
-          <span className="room-limit">{visualParticipants.length} / {ROOM_PARTICIPANT_LIMIT} участников</span>
+          <span className="room-limit">{visualParticipants.length} / {roomCapacity(currentRoom.id)} человек</span>
         </div>
       </header>
       <div className={`conference-content${chatOpen ? ' has-chat' : ''}`} style={chatPanelStyle}>
@@ -1572,6 +1574,8 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [participantCounts, setParticipantCounts] = useState<Record<string, number>>({});
+  const isVisible = (item: RoomInfo) => roomCapacity(item.id) !== 2 || participantCounts[item.id] < 2;
+  const unavailable = !isVisible(room);
   const [rememberedNameLoaded, setRememberedNameLoaded] = useState(false);
   const [hasRememberedName, setHasRememberedName] = useState(false);
   const automaticJoinAttempted = useRef(false);
@@ -1637,13 +1641,14 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
   }
 
   useEffect(() => {
-    if (!isDirectRoomLink || !rememberedNameLoaded || !hasRememberedName || name.trim().length < 2 || pending || automaticJoinAttempted.current) return;
+    if (!isDirectRoomLink || room.id !== linkedRoomId || !rememberedNameLoaded || !hasRememberedName || name.trim().length < 2 || pending || automaticJoinAttempted.current) return;
     automaticJoinAttempted.current = true;
     void connectWithName(name);
-  }, [isDirectRoomLink, rememberedNameLoaded, hasRememberedName, name, pending]);
+  }, [isDirectRoomLink, linkedRoomId, room.id, rememberedNameLoaded, hasRememberedName, name, pending]);
 
   function join(event: React.FormEvent) {
     event.preventDefault();
+    if (unavailable) return;
     void connectWithName(name);
   }
 
@@ -1651,12 +1656,12 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
     <main className="join-page">
       <form className="join-card" onSubmit={join}>
         <h1>Выберите комнату</h1>
-        <p>Шесть постоянных комнат. Вход — по имени, без регистрации.</p>
+        <p>Вход по имени, без регистрации.</p>
         <div className="room-picker" role="radiogroup" aria-label="Комната">
-          {ROOMS.map((item) => (
+          {ROOMS.filter(isVisible).map((item) => (
             <button key={item.id} type="button" role="radio" aria-checked={room.id === item.id} className={room.id === item.id ? 'is-selected' : ''} onClick={() => setRoom(item)}>
               <span className="room-name">{item.name}</span>
-              <span className="room-count">({participantCounts[item.id] ?? 0}/{ROOM_PARTICIPANT_LIMIT} человек)</span>
+              <span className="room-count">({participantCounts[item.id] ?? 0}/{roomCapacity(item.id)} человек)</span>
             </button>
           ))}
         </div>
@@ -1665,7 +1670,7 @@ function JoinScreen({ initialName, initialRoom, onConnected }: { initialName: st
           <input autoFocus value={name} maxLength={32} onChange={(event) => setName(event.target.value)} placeholder={`Например, ${namePlaceholder}`} />
         </label>
         {error && <p className="error" role="alert">{error}</p>}
-        <button disabled={pending}>{pending ? 'Подключаем…' : 'Войти в комнату'}</button>
+        <button disabled={pending || unavailable}>{pending ? 'Подключаем…' : unavailable ? 'Выберите доступную комнату' : 'Войти в комнату'}</button>
       </form>
     </main>
   );
